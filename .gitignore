@@ -42,6 +42,7 @@
 /*.md
 !README.md
 !CHANGELOG.md
+!CLAUDE.md
 
 # ==== 截图（严禁上传）====
 /screenshots/
