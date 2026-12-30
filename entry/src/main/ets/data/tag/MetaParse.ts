@@ -1041,6 +1041,9 @@ export function probeCodec(head4: Uint8Array, ext: string): string {
   if (head4.length >= 4 && matchTag(head4, 0, 'MAC ')) {
     return 'ape';
   }
+  if (head4.length >= 4 && (matchTag(head4, 0, 'DSD ') || matchTag(head4, 0, 'FRM8'))) {
+    return 'dsd';
+  }
   if (head4.length >= 3 && matchTag(head4, 0, 'ID3')) {
     return 'mp3';
   }

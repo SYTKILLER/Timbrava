@@ -21,7 +21,6 @@ export struct MiniPlayer {
   @State playing: boolean = false;
   @State pos: number = 0;
   @State dur: number = 0;
-  private posTimer: number = -1;
 
   onChange(): void {
     this.refresh();
@@ -30,20 +29,10 @@ export struct MiniPlayer {
   aboutToAppear(): void {
     hilog.debug(DOMAIN, TAG, 'aboutToAppear (builder remount?)');
     this.refresh();
-    // 播放中秒级位置刷新(增量通道,250ms 粒度由控制器 posVer 提供,这里兜底拉取)
-    this.posTimer = setInterval((): void => {
-      if (PlayerController.get().isPlaying) {
-        this.pos = PlayerController.get().positionMs;
-      }
-    }, 1000) as number;
   }
 
   aboutToDisappear(): void {
     hilog.debug(DOMAIN, TAG, 'aboutToDisappear');
-    if (this.posTimer >= 0) {
-      clearInterval(this.posTimer);
-      this.posTimer = -1;
-    }
   }
 
   private refresh(): void {

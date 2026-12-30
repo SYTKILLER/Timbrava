@@ -94,21 +94,36 @@ private:
     bool abortFadeLocked(bool adoptDecoder);
     // 渲染回调混音读:旧 ring_ + 新 session->ring2 各取 frames 帧,F32 加权合成。返回混音帧数。
     size_t xfMixRead(uint8_t *out, size_t frames, int channels, OutputFormat srcFmt);
+    void waitRenderCbIdle() const;
+    void clearGaplessBounds();
+    void pushGaplessBound(int64_t frames);
+    void cleanupDrainedSession();
 
-    // crossfade 状态(xfM_ 仅保护 xfSession_ 指针交接;锁序:stateM_ → xfM_ → session->m)
+    // 实时音频回调无锁事件环(仅 RT 回调单写,pollEvents 单读,零锁零分配零日志)
+    enum class RtEvent : uint8_t { NONE = 0, GAPLESS_NEXT, UNDERRUN, XF_FADE_START, XF_PROMOTED };
+    void pushRtEvent(RtEvent ev) noexcept;
+
+    // 实时回调活跃标志(Dekker seq_cst 屏障:非 RT 线程在清空 ring_/释放 xfSession_ 前等待回调退出)
+    std::atomic<bool> inRenderCb_{false};
+
+    // crossfade 状态(xfM_ 仅保护非 RT 侧 xfSession_/xfDrainingSession_ 所有权;RT 仅无锁读 xfSessionPtr_)
     std::mutex xfM_;
     std::shared_ptr<CrossfadeSession> xfSession_;
+    std::shared_ptr<CrossfadeSession> xfDrainingSession_; // promote 后保活至 ring2 排空
+    std::atomic<CrossfadeSession *> xfSessionPtr_{nullptr};
     std::atomic<bool> xfEnabled_{false};
     std::atomic<int> xfMs_{0};
-    std::atomic<bool> f32Render_{false}; // 当前渲染格式是否 F32(openTrack 决定;混音仅在 F32 域可行)
-    std::atomic<bool> xfPending_{false};  // 已排程:渲染消费 xfStartIn_ 帧后进入混音
-    std::atomic<bool> xfActive_{false};   // 混音窗口进行中
-    std::atomic<bool> xfPromoted_{false}; // 新曲已接管 ring_(旧流废弃)
-    std::atomic<bool> xfEngaged_{false};  // 本曲交接已改走 crossfade(压制旧曲 end 事件)
-    std::atomic<int64_t> xfStartIn_{0};   // 距混音开始还需消费的旧流帧数
-    int64_t xfConsumed_ = 0;              // 混音窗口已消费帧数(仅渲染线程)
+    std::atomic<bool> f32Render_{false};      // 当前渲染格式是否 F32(openTrack 决定;混音仅在 F32 域可行)
+    std::atomic<bool> xfPending_{false};      // 已排程:渲染消费 xfStartIn_ 帧后进入混音
+    std::atomic<bool> xfActive_{false};       // 混音窗口进行中
+    std::atomic<bool> xfPromoted_{false};     // 混音结束:待解码线程收编新曲解码器并预填 ring_
+    std::atomic<bool> xfDrainingRing2_{false}; // promote 后 RT 继续直读 ring2 直至无缝切回 ring_(零 4MB 搬运)
+    std::atomic<bool> xfRingReady_{false};    // 解码线程已完成 ring_ 复位与预填,RT 读空 ring2 后即可切回
+    std::atomic<bool> xfEngaged_{false};      // 本曲交接已改走 crossfade(压制旧曲 end 事件)
+    std::atomic<int64_t> xfStartIn_{0};       // 距混音开始还需消费的旧流帧数
+    int64_t xfConsumed_ = 0;                  // 混音窗口已消费帧数(仅渲染线程)
     std::thread xfThread_;
-    std::vector<uint8_t> xfTmpA_; // 渲染线程草稿(混音旧流字节/搬运 bounce;仅回调线程访问)
+    std::vector<uint8_t> xfTmpA_; // 渲染线程预分配草稿(混音旧流字节;仅回调线程访问,零动态分配)
     std::vector<uint8_t> xfTmpB_; // 混音新流字节
     std::vector<float> xfTmpF_;   // 混音新流 F32
     // ring 读出暂存(仅回调线程访问)。整型源→F32 输出为扩容转换(每样本 2/1 字节→4 字节),
@@ -144,11 +159,16 @@ private:
     std::mutex wakeM_;
 
     std::atomic<int64_t> framesConsumed_{0};
-    // gapless 交接账本:每项 = 到下一曲交界还剩多少帧(按"实际写入 ring 的帧数"记账)。
-    // 解码线程换曲时 push,渲染回调消费后扣减,扣穿即发 gaplessNext——事件与听感同步,
-    // 且天然支持多曲连环预缓冲(ring 内排多曲时逐界通知)。seek/stop 清空。
-    std::mutex boundsM_;
-    std::vector<int64_t> gaplessBounds_;
+    // gapless 交接账本(无锁 SPSC + 代次清空):解码线程单写,RT 渲染回调单读。
+    struct GaplessBound {
+        int64_t frames = 0;
+        uint64_t gen = 0;
+    };
+    static constexpr size_t kGaplessCap = 64;
+    GaplessBound gaplessRing_[kGaplessCap]{};
+    std::atomic<size_t> gaplessHead_{0};
+    std::atomic<size_t> gaplessTail_{0};
+    std::atomic<uint64_t> gaplessGen_{1};
     int64_t curWrittenFrames_ = 0; // 本曲已写入 ring 帧数(仅解码线程维护)
     std::atomic<bool> eof_{false};
     std::atomic<bool> seeking_{false};
@@ -177,6 +197,11 @@ private:
     std::vector<uint8_t> resCarryBuf_;
     std::vector<uint8_t> resTmpBuf_; // ring 读临时缓冲(复用,避免回调内分配)
     std::atomic<bool> resDrained_{false}; // eof 后重采样尾部播完(解码线程等它再发 end)
+
+    static constexpr size_t kRtEventCap = 64;
+    RtEvent rtEventRing_[kRtEventCap]{};
+    std::atomic<size_t> rtEventHead_{0};
+    std::atomic<size_t> rtEventTail_{0};
 
     std::mutex evM_;
     std::deque<std::string> events_;

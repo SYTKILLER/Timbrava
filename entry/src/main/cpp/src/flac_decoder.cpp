@@ -64,6 +64,12 @@ bool FlacDecoder::openFile(int fd, const TrackInfo &hint)
             close();
             return false;
         }
+        if (flac_->sampleRate == 0 || flac_->channels == 0 || flac_->channels > 8) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "invalid flac stream params rate=%{public}u ch=%{public}u",
+                         flac_->sampleRate, flac_->channels);
+            close();
+            return false;
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "open ok(mmap) rate=%{public}d ch=%{public}d bits=%{public}d",
                      static_cast<int>(flac_->sampleRate), static_cast<int>(flac_->channels),
                      static_cast<int>(flac_->bitsPerSample));
@@ -87,6 +93,12 @@ bool FlacDecoder::openFile(int fd, const TrackInfo &hint)
     flac_ = drflac_open(FlacReadCb, FlacSeekCb, FlacTellCb, file_, nullptr);
     if (flac_ == nullptr) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "drflac_open fail(非 FLAC 或头损坏)");
+        return false;
+    }
+    if (flac_->sampleRate == 0 || flac_->channels == 0 || flac_->channels > 8) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "invalid flac stream params rate=%{public}u ch=%{public}u",
+                     flac_->sampleRate, flac_->channels);
+        close();
         return false;
     }
     info_.sampleRate = static_cast<int>(flac_->sampleRate);

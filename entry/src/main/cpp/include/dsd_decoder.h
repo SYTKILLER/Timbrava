@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 #include "decoder.h"
 #include "mmap_file.h"
@@ -58,6 +59,11 @@ private:
     int64_t framesTotal_ = 0;
     int64_t framePos_ = 0;
     int64_t dsdRate_ = 0;
+
+    // 非 mmap 小文件(<16MB)读缓存:把 ~176k/s 的 fseek+fread 压低至顺序块读
+    std::vector<uint8_t> cacheBuf_;
+    int64_t cacheStart_ = 0;
+    size_t cacheLen_ = 0;
 };
 
 } // namespace timbrava

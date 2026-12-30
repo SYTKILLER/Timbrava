@@ -6,21 +6,31 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 
-include_directories(${NATIVERENDER_ROOT_PATH}
-                    ${NATIVERENDER_ROOT_PATH}/include)
+set(TIMBRAVA_OWN_SOURCES
+    timbrava_napi.cpp
+    src/dsp.cpp
+    src/engine.cpp
+    src/flac_decoder.cpp
+    src/wav_decoder.cpp
+    src/dsd_decoder.cpp
+    src/flac_tag_writer.cpp
+    src/mmap_file.cpp
+    src/audio_output.cpp
+    src/viz.cpp)
 
 add_library(timbrava_core SHARED
-            timbrava_napi.cpp
-            src/dsp.cpp
-            src/engine.cpp
-            src/flac_decoder.cpp
-            src/wav_decoder.cpp
-            src/dsd_decoder.cpp
-            src/flac_tag_writer.cpp
-            src/mmap_file.cpp
-            src/audio_output.cpp
-            src/viz.cpp
+            ${TIMBRAVA_OWN_SOURCES}
             third_party/xxhash.c)
+
+target_include_directories(timbrava_core PRIVATE
+                           ${NATIVERENDER_ROOT_PATH}
+                           ${NATIVERENDER_ROOT_PATH}/include)
+target_include_directories(timbrava_core SYSTEM PRIVATE
+                           ${NATIVERENDER_ROOT_PATH}/third_party)
+
+set_source_files_properties(${TIMBRAVA_OWN_SOURCES} PROPERTIES
+                            COMPILE_OPTIONS "-Wall;-Wextra")
+target_compile_options(timbrava_core PRIVATE $<$<CONFIG:Release>:-O2>)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_definitions(timbrava_core PRIVATE TIMBRAVA_DEBUG_TOOLS=1)

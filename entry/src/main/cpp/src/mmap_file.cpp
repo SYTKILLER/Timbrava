@@ -32,10 +32,13 @@ bool MmapFile::open(int fd)
                      errno, static_cast<long long>(st.st_size));
         return false;
     }
-    // 预触首尾页,把页错误从解码热路径挪到打开时刻
-    ::madvise(p, static_cast<size_t>(st.st_size), MADV_WILLNEED);
+    const size_t mapSize = static_cast<size_t>(st.st_size);
+    // 顺序流式提示 + 仅预读前 512KB,避免 1GB+ DSD/FLAC 整文件 WILLNEED 引发内存暴涨与打开卡顿
+    ::madvise(p, mapSize, MADV_SEQUENTIAL);
+    const size_t preload = mapSize < (512u * 1024u) ? mapSize : (512u * 1024u);
+    ::madvise(p, preload, MADV_WILLNEED);
     data_ = static_cast<uint8_t *>(p);
-    size_ = static_cast<size_t>(st.st_size);
+    size_ = mapSize;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "mmap ok size=%{public}lld",
                  static_cast<long long>(size_));
     return true;

@@ -3,7 +3,7 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HdsTabs, HdsTabsFloatingStyle, hdsMaterial, HdsBarLayoutMode, HdsTabsController, HdsBarStyle,
   HdsTabsBarChangeMode } from '@kit.UIDesignKit';
-import { SymbolGlyphModifier, display } from '@kit.ArkUI';
+import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { KeyCode } from '@kit.InputKit';
 import { PlayerController } from '../service/PlayerController';
@@ -70,6 +70,10 @@ struct Index {
       this.hdsController.applyMiniBarStyle(collapsed ? HdsBarStyle.COLLAPSE : HdsBarStyle.EXPAND);
       this.syncCacheStyle(collapsed ? HdsBarStyle.COLLAPSE : HdsBarStyle.EXPAND);
     });
+  }
+
+  aboutToDisappear(): void {
+    BarCollapse.unbind();
   }
 
   pageBg(): ResourceColor {
@@ -260,7 +264,8 @@ struct Index {
         timeout: 600,
         transition: (proxy: NavigationTransitionProxy): void => {
           const fromVp = AppStorage.get<number>('playerExitFrom') ?? 0;
-          const vh = px2vp(display.getDefaultDisplaySync().height);
+          const winH = AppStorage.get<number>('winHVp') ?? 0;
+          const vh = winH > 0 ? winH : 800;
           this.getUIContext().animateTo({
             duration: 240,
             curve: Curve.Friction,

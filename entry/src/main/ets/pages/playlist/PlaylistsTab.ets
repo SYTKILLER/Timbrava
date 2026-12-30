@@ -288,8 +288,11 @@ export struct PlaylistsTab {
       }
       const path = `${dir}/${safeFileName(name)}.m3u`;
       const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, text);
-      fs.closeSync(f);
+      try {
+        fs.writeSync(f.fd, text);
+      } finally {
+        fs.closeSync(f);
+      }
       this.toast(L($r('app.string.m3u_exported'), path));
       hilog.info(DOMAIN, TAG, 'export %{public}d songs -> %{public}s', songs.length, path);
     } catch (e) {

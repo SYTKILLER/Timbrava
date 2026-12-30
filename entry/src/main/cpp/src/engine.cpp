@@ -29,8 +29,46 @@ void Engine::pushEvent(const std::string &json)
     events_.push_back(json);
 }
 
+void Engine::pushRtEvent(RtEvent ev) noexcept
+{
+    const size_t t = rtEventTail_.load(std::memory_order_relaxed);
+    const size_t h = rtEventHead_.load(std::memory_order_acquire);
+    if (t - h >= kRtEventCap) {
+        return; // 防积压:实时路径绝不阻塞
+    }
+    rtEventRing_[t & (kRtEventCap - 1)] = ev;
+    rtEventTail_.store(t + 1, std::memory_order_release);
+}
+
 void Engine::pollEvents(std::vector<std::string> &out)
 {
+    // 先无锁排空实时回调事件环(并将日志输出转移到非 RT 线程)
+    size_t h = rtEventHead_.load(std::memory_order_relaxed);
+    const size_t t = rtEventTail_.load(std::memory_order_acquire);
+    while (h != t) {
+        const RtEvent ev = rtEventRing_[h & (kRtEventCap - 1)];
+        ++h;
+        switch (ev) {
+            case RtEvent::GAPLESS_NEXT:
+                out.push_back("{\"ev\":\"gaplessNext\"}");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "gapless reached, notified");
+                break;
+            case RtEvent::UNDERRUN:
+                out.push_back("{\"ev\":\"underrun\"}");
+                break;
+            case RtEvent::XF_FADE_START:
+                out.push_back("{\"ev\":\"gaplessNext\"}");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade fade start");
+                break;
+            case RtEvent::XF_PROMOTED:
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade promoted (zero-copy handoff)");
+                break;
+            default:
+                break;
+        }
+    }
+    rtEventHead_.store(h, std::memory_order_release);
+
     std::lock_guard<std::mutex> lk(evM_);
     while (!events_.empty()) {
         out.push_back(events_.front());
@@ -132,7 +170,10 @@ void packF32ToInt(const float *src, size_t frames, int channels, OutputFormat ds
             double d = static_cast<double>(src[i]) * 2147483648.0;
             if (d > 2147483647.0) d = 2147483647.0;
             if (d < -2147483648.0) d = -2147483648.0;
-            const uint32_t u = static_cast<uint32_t>(static_cast<int32_t>(d));
+            const int64_t clamped = std::llround(d);
+            const int32_t s32 = static_cast<int32_t>(
+                std::max<int64_t>(-2147483648LL, std::min<int64_t>(2147483647LL, clamped)));
+            const uint32_t u = static_cast<uint32_t>(s32);
             dst[i * 4] = static_cast<uint8_t>(u & 0xFF);
             dst[i * 4 + 1] = static_cast<uint8_t>((u >> 8) & 0xFF);
             dst[i * 4 + 2] = static_cast<uint8_t>((u >> 16) & 0xFF);
@@ -165,6 +206,51 @@ void Engine::requestResamplerReset(int64_t startFrame)
     resResetGen_.fetch_add(1, std::memory_order_release);
 }
 
+void Engine::waitRenderCbIdle() const
+{
+    for (int i = 0; i < 500 && inRenderCb_.load(std::memory_order_seq_cst); ++i) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+}
+
+void Engine::clearGaplessBounds()
+{
+    gaplessGen_.fetch_add(1, std::memory_order_release);
+}
+
+void Engine::pushGaplessBound(int64_t frames)
+{
+    const size_t t = gaplessTail_.load(std::memory_order_relaxed);
+    const size_t h = gaplessHead_.load(std::memory_order_acquire);
+    if (t - h >= kGaplessCap) {
+        return;
+    }
+    gaplessRing_[t & (kGaplessCap - 1)] = GaplessBound{frames, gaplessGen_.load(std::memory_order_relaxed)};
+    gaplessTail_.store(t + 1, std::memory_order_release);
+}
+
+void Engine::cleanupDrainedSession()
+{
+    if (xfDrainingRing2_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_ptr<CrossfadeSession> stale;
+    {
+        std::lock_guard<std::mutex> lk(xfM_);
+        if (xfDrainingSession_ == nullptr) {
+            return;
+        }
+        if (xfSession_ == nullptr) {
+            xfSessionPtr_.store(nullptr, std::memory_order_seq_cst);
+        }
+        stale = std::move(xfDrainingSession_);
+    }
+    if (stale != nullptr) {
+        waitRenderCbIdle();
+        stale.reset();
+    }
+}
+
 void Engine::engageCrossfadeLocked(std::unique_ptr<IDecoder> inc, int64_t fadeFrames)
 {
     if (xfThread_.joinable()) {
@@ -176,23 +262,24 @@ void Engine::engageCrossfadeLocked(std::unique_ptr<IDecoder> inc, int64_t fadeFr
     xfConsumed_ = 0;
     // 注意:xfStartIn_ 由调用方在 engage 前算好(旧流余量-fade 窗口),此处不得重置
     // (0.23.0 实测:重置导致倒计=0、fade 起点提前到播放起点)
-    xfPromoted_ = false;
+    xfPromoted_.store(false, std::memory_order_release);
+    xfDrainingRing2_.store(false, std::memory_order_release);
+    xfRingReady_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(xfM_);
         xfSession_ = sess;
+        xfDrainingSession_.reset();
+        xfSessionPtr_.store(sess.get(), std::memory_order_seq_cst);
     }
     // 时间轴即刻切新曲(Spotify 语义:fade 开始=切曲;positionMs 由渲染线程在新曲流上累计)
     info_ = inc->info();
     syncInfoAtomicsLocked();
     framesConsumed_ = 0;
     curWrittenFrames_ = 0;
-    {
-        std::lock_guard<std::mutex> lk(boundsM_);
-        gaplessBounds_.clear(); // 旧账本作废:本次交接不再发 gaplessNext
-    }
-    xfPending_ = true;
-    xfActive_ = false;
-    xfEngaged_ = true;
+    clearGaplessBounds(); // 旧账本作废:本次交接不再发 gaplessNext
+    xfPending_.store(true, std::memory_order_release);
+    xfActive_.store(false, std::memory_order_release);
+    xfEngaged_.store(true, std::memory_order_release);
     hasNext_ = false;
 
     // 线程仅捕获 shared_ptr<CrossfadeSession>(绝不捕获 this),彻底消除超时 detach 后的 UAF
@@ -248,14 +335,22 @@ void Engine::engageCrossfadeLocked(std::unique_ptr<IDecoder> inc, int64_t fadeFr
 // 并把 session->ring2 已解码头部搬运进 ring_ 续流(seek/倍速变更场景:时间轴已属新曲)。
 bool Engine::abortFadeLocked(bool adopt)
 {
-    const bool wasActive = xfPending_.load() || xfActive_.load() || xfEngaged_.load();
-    xfPending_ = false;
-    xfActive_ = false;
-    xfPromoted_ = false;
+    const bool wasActive = xfPending_.load() || xfActive_.load() || xfEngaged_.load() ||
+                           xfDrainingRing2_.load() || xfPromoted_.load();
+    xfPending_.store(false, std::memory_order_seq_cst);
+    xfActive_.store(false, std::memory_order_seq_cst);
+    xfPromoted_.store(false, std::memory_order_seq_cst);
+    xfDrainingRing2_.store(false, std::memory_order_seq_cst);
+    xfRingReady_.store(false, std::memory_order_seq_cst);
+    xfSessionPtr_.store(nullptr, std::memory_order_seq_cst);
+    waitRenderCbIdle(); // 确保渲染回调不再访问 sess 或 ring2
+
     std::shared_ptr<CrossfadeSession> sess;
+    std::shared_ptr<CrossfadeSession> drainingSess;
     {
         std::lock_guard<std::mutex> lk(xfM_);
         sess = std::move(xfSession_);
+        drainingSess = std::move(xfDrainingSession_);
     }
     bool adoptedOut = false;
     if (sess != nullptr) {
@@ -285,6 +380,9 @@ bool Engine::abortFadeLocked(bool adopt)
             xfThread_.join();
         }
         if (adoptedOut) {
+            // 非实时路径(setSpeed/applySeek):在 seeking_ 或静默态下搬运残余音频
+            const bool prevSeeking = seeking_.exchange(true, std::memory_order_seq_cst);
+            waitRenderCbIdle();
             ring_.flushAll();
             std::vector<uint8_t> bounce(256 * 1024);
             for (;;) {
@@ -294,11 +392,13 @@ bool Engine::abortFadeLocked(bool adopt)
                 }
                 ring_.write(bounce.data(), n);
             }
+            seeking_.store(prevSeeking, std::memory_order_release);
         }
     } else if (xfThread_.joinable()) {
         xfThread_.join();
     }
-    xfEngaged_ = false;
+    drainingSess.reset();
+    xfEngaged_.store(false, std::memory_order_release);
     notifyWake();
     if (wasActive) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade aborted adopt=%{public}d", adoptedOut ? 1 : 0);
@@ -306,105 +406,100 @@ bool Engine::abortFadeLocked(bool adopt)
     return adoptedOut;
 }
 
-// 渲染回调混音读:旧 ring_(gOut 线性淡出)+ 新 session->ring2(gIn 线性淡入)F32 加权合成。
-// 返回本块计入新曲时间轴的帧数(= 请求帧数;缺失按静音处理并照常推进窗口)。
+// 渲染回调混音读(无锁、零堆分配、零日志):
+// 旧 ring_(gOut 线性淡出)+ 新 session->ring2(gIn 线性淡入)F32 加权合成。
+// 窗口结束时仅置位原子标志切换至 xfDrainingRing2_(零 4MB 搬运),由 decodeLoop 异步接力。
 size_t Engine::xfMixRead(uint8_t *out, size_t frames, int channels, OutputFormat srcFmt)
 {
-    std::shared_ptr<CrossfadeSession> sess;
-    {
-        std::lock_guard<std::mutex> lk(xfM_);
-        sess = xfSession_;
-    }
-    if (sess == nullptr) {
-        std::memset(out, 0, frames * static_cast<size_t>(channels) * 4);
-        xfActive_ = false;
+    CrossfadeSession *sess = xfSessionPtr_.load(std::memory_order_seq_cst);
+    if (sess == nullptr || frames == 0) {
+        if (frames > 0) {
+            std::memset(out, 0, frames * static_cast<size_t>(channels) * 4);
+        }
+        xfActive_.store(false, std::memory_order_release);
         return frames;
     }
     const int srcBps = srcFmt == OutputFormat::U8 ? 1 : srcFmt == OutputFormat::S16LE ? 2 : 4;
     const size_t frameBytes = static_cast<size_t>(channels * srcBps);
-    const size_t need = frames * frameBytes;
-    if (xfTmpA_.size() < need) {
-        xfTmpA_.resize(need);
+    const size_t capA = xfTmpA_.size() / frameBytes;
+    const size_t capB = xfTmpB_.size() / frameBytes;
+    const size_t capF = xfTmpF_.size() / static_cast<size_t>(channels);
+    const size_t maxChunk = std::min({capA, capB, capF});
+    if (maxChunk == 0) {
+        std::memset(out, 0, frames * static_cast<size_t>(channels) * 4);
+        return frames;
     }
-    if (xfTmpB_.size() < need) {
-        xfTmpB_.resize(need);
-    }
-    if (xfTmpF_.size() < frames * static_cast<size_t>(channels)) {
-        xfTmpF_.resize(frames * static_cast<size_t>(channels));
-    }
-    const size_t nOld = ring_.read(xfTmpA_.data(), need);
-    const size_t nNew = sess->ring2.read(xfTmpB_.data(), need);
-    const size_t oldFrames = nOld / frameBytes;
-    const size_t newFrames = nNew / frameBytes;
-    const double t = sess->fadeFrames > 0
-                         ? std::min(1.0, static_cast<double>(xfConsumed_) / static_cast<double>(sess->fadeFrames))
-                         : 1.0;
-    const float gOut = static_cast<float>(1.0 - t);
-    const float gIn = oldFrames < frames ? 1.0f : static_cast<float>(t); // 旧流提前干:新流直接全量
-    float *dst = reinterpret_cast<float *>(out);
-    std::memset(dst, 0, frames * static_cast<size_t>(channels) * 4); // 缺帧区静音(underrun 兜底)
-    if (oldFrames > 0) {
-        timbrava::convertToInterleavedF32(xfTmpA_.data(), oldFrames * frameBytes, srcFmt, dst);
-        for (size_t i = 0; i < oldFrames * static_cast<size_t>(channels); i++) {
-            dst[i] *= gOut;
-        }
-    }
-    if (newFrames > 0) {
-        timbrava::convertToInterleavedF32(xfTmpB_.data(), newFrames * frameBytes, srcFmt, xfTmpF_.data());
-        for (size_t i = 0; i < newFrames * static_cast<size_t>(channels); i++) {
-            xfTmpF_[i] *= gIn;
-        }
-        for (size_t i = 0; i < newFrames * static_cast<size_t>(channels); i++) {
-            dst[i] += xfTmpF_[i];
-        }
-    }
-    xfConsumed_ += static_cast<int64_t>(frames);
-    // 窗口走完(或新曲短于窗口且已耗尽)→ promote:ring2 残余搬运进 ring_,主解码线程接手
-    if (xfConsumed_ >= sess->fadeFrames || (xfConsumed_ >= sess->totalFrames && sess->totalFrames > 0)) {
-        ring_.flushAll(); // 旧流残余废弃
-        if (xfTmpA_.size() < 256 * 1024) {
-            xfTmpA_.resize(256 * 1024);
-        }
-        for (;;) {
-            const size_t n = sess->ring2.read(xfTmpA_.data(), 256 * 1024);
-            if (n == 0) {
-                break;
+
+    size_t doneFrames = 0;
+    float *dstBase = reinterpret_cast<float *>(out);
+    while (doneFrames < frames) {
+        const size_t chunk = std::min(frames - doneFrames, maxChunk);
+        const size_t need = chunk * frameBytes;
+        const size_t nOld = ring_.read(xfTmpA_.data(), need);
+        const size_t nNew = sess->ring2.read(xfTmpB_.data(), need);
+        const size_t oldFrames = nOld / frameBytes;
+        const size_t newFrames = nNew / frameBytes;
+        const double t = sess->fadeFrames > 0
+                             ? std::min(1.0, static_cast<double>(xfConsumed_) / static_cast<double>(sess->fadeFrames))
+                             : 1.0;
+        const float gOut = static_cast<float>(1.0 - t);
+        const float gIn = oldFrames < chunk ? 1.0f : static_cast<float>(t);
+        float *dst = dstBase + doneFrames * static_cast<size_t>(channels);
+        std::memset(dst, 0, chunk * static_cast<size_t>(channels) * 4);
+        if (oldFrames > 0) {
+            timbrava::convertToInterleavedF32(xfTmpA_.data(), oldFrames * frameBytes, srcFmt, dst);
+            for (size_t i = 0; i < oldFrames * static_cast<size_t>(channels); i++) {
+                dst[i] *= gOut;
             }
-            ring_.write(xfTmpA_.data(), n);
         }
+        if (newFrames > 0) {
+            timbrava::convertToInterleavedF32(xfTmpB_.data(), newFrames * frameBytes, srcFmt, xfTmpF_.data());
+            for (size_t i = 0; i < newFrames * static_cast<size_t>(channels); i++) {
+                xfTmpF_[i] *= gIn;
+            }
+            for (size_t i = 0; i < newFrames * static_cast<size_t>(channels); i++) {
+                dst[i] += xfTmpF_[i];
+            }
+        }
+        xfConsumed_ += static_cast<int64_t>(chunk);
+        doneFrames += chunk;
+    }
+
+    // 窗口走完(或新曲短于窗口且已耗尽)→ 零拷贝 promote:
+    // RT 回调继续直读 sess->ring2(xfDrainingRing2_=true),由 decodeLoop 异步接管 decoder_ 并预填 ring_。
+    if (xfConsumed_ >= sess->fadeFrames || (xfConsumed_ >= sess->totalFrames && sess->totalFrames > 0)) {
         sess->promoted.store(true, std::memory_order_release);
-        sess->ring2.abort(); // 解开 xf 线程可能阻塞的 write;其见 promoted 即退
-        sess->cv.notify_all();
-        xfPromoted_ = true;
-        xfActive_ = false;
-        wakeCv_.notify_all();
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade promoted consumed=%{public}lld",
-                     static_cast<long long>(xfConsumed_));
+        xfDrainingRing2_.store(true, std::memory_order_release);
+        xfPromoted_.store(true, std::memory_order_release);
+        xfActive_.store(false, std::memory_order_release);
+        pushRtEvent(RtEvent::XF_PROMOTED);
     }
     return frames;
 }
 
-// 渲染回调消费 frames 帧后调用:扣减交接账本头,扣穿(播到交界)即通知上层。
-// 事件与实际听感同步(解码器读尽≠播到交界);回调块 ~10ms,一次消费穿两界概率≈0,不循环。
+// 渲染回调消费 frames 帧后调用(无锁 SPSC):扣减交接账本头,扣穿即经无锁事件环通知上层。
 void Engine::consumeGaplessFrames(int64_t frames)
 {
     if (frames <= 0) {
         return;
     }
-    std::lock_guard<std::mutex> lk(boundsM_);
-    if (gaplessBounds_.empty()) {
-        return;
+    const uint64_t curGen = gaplessGen_.load(std::memory_order_acquire);
+    size_t h = gaplessHead_.load(std::memory_order_relaxed);
+    const size_t t = gaplessTail_.load(std::memory_order_acquire);
+    while (h != t && gaplessRing_[h & (kGaplessCap - 1)].gen != curGen) {
+        ++h;
     }
-    gaplessBounds_.front() -= frames;
-    if (gaplessBounds_.front() <= 0) {
-        const int64_t spill = -gaplessBounds_.front(); // 本块跨入新曲的帧数
-        gaplessBounds_.erase(gaplessBounds_.begin());
-        // 位置归位:新曲从 spill 起计(帧计数此前连续跨曲累计,若在交换时清零会把旧曲
-        // 尾部时长误计入新曲位置——必须在渲染真正播到交界时归位)
-        framesConsumed_.store(spill);
-        pushEvent("{\"ev\":\"gaplessNext\"}");
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "gapless reached, notified");
+    if (h != t) {
+        GaplessBound &head = gaplessRing_[h & (kGaplessCap - 1)];
+        head.frames -= frames;
+        if (head.frames <= 0) {
+            const int64_t spill = -head.frames;
+            ++h;
+            framesConsumed_.store(spill, std::memory_order_release);
+            pushRtEvent(RtEvent::GAPLESS_NEXT);
+        }
     }
+    gaplessHead_.store(h, std::memory_order_release);
 }
 
 void Engine::ensureThread()
@@ -458,16 +553,20 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
     seeking_ = false;
     seekTargetFrames_ = -1;
     // crossfade 状态清零(stopTrack 已 abort,此处兜底复位全部过渡态)
-    xfPending_ = false;
-    xfActive_ = false;
-    xfPromoted_ = false;
-    xfEngaged_ = false;
+    xfPending_.store(false, std::memory_order_release);
+    xfActive_.store(false, std::memory_order_release);
+    xfPromoted_.store(false, std::memory_order_release);
+    xfDrainingRing2_.store(false, std::memory_order_release);
+    xfRingReady_.store(false, std::memory_order_release);
+    xfEngaged_.store(false, std::memory_order_release);
+    xfSessionPtr_.store(nullptr, std::memory_order_seq_cst);
     {
         std::lock_guard<std::mutex> xlk(xfM_);
         xfSession_.reset();
+        xfDrainingSession_.reset();
     }
 
-    // 重采样状态复位(此刻 out_ 已销毁,渲染回调未运行,可安全直接复位并同步代次)
+    // 重采样与回调草稿缓冲一次性预分配(此刻 out_ 已销毁,渲染回调未运行;保证 RT 回调零堆分配)
     resFifo_.clear();
     resBase_ = 0;
     resIdx_ = 0;
@@ -475,8 +574,18 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
     resCarryBuf_.clear();
     resDrained_ = false;
     resAppliedGen_ = resResetGen_.load(std::memory_order_acquire);
-    renderTmp_.reserve(64 * 1024);
-    dspIntTmp_.reserve(16 * 1024);
+    const size_t chSz = static_cast<size_t>(info_.channels > 0 ? info_.channels : 2);
+    const size_t srcBpsSz = fmt_ == OutputFormat::U8 ? 1u : fmt_ == OutputFormat::S16LE ? 2u : 4u;
+    const size_t frameBytesSz = chSz * srcBpsSz;
+    const size_t maxCbFrames = std::max<size_t>(16384u, static_cast<size_t>(info_.sampleRate > 0 ? info_.sampleRate : 48000) / 4u);
+    renderTmp_.resize(maxCbFrames * frameBytesSz);
+    dspIntTmp_.resize(maxCbFrames * chSz);
+    xfTmpA_.resize(maxCbFrames * frameBytesSz);
+    xfTmpB_.resize(maxCbFrames * frameBytesSz);
+    xfTmpF_.resize(maxCbFrames * chSz);
+    resTmpBuf_.resize(64u * 1024u);
+    resCarryBuf_.reserve(128u * 1024u);
+    resFifo_.reserve(maxCbFrames * 4u * chSz);
 
     // DSP(PEQ/RG/跳过静音)或倍速启用时渲染走 F32 管线;关闭时保持整型直通(比特完美)
     // crossfade(0.23.0):混音需 F32 域,启用时恒走 F32(混音窗口外的恒等路径听感无差)
@@ -497,6 +606,17 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
     bool ok = out_->createWithFormat(
         info_, renderFmt,
         [this, channels, fmtCopy, renderFmt](OH_AudioRenderer *, void *, void *buffer, int32_t length) -> OH_AudioData_Callback_Result {
+            struct RenderCbGuard {
+                std::atomic<bool> &flag;
+                explicit RenderCbGuard(std::atomic<bool> &f) noexcept : flag(f) {
+                    flag.store(true, std::memory_order_seq_cst);
+                }
+                ~RenderCbGuard() noexcept {
+                    flag.store(false, std::memory_order_seq_cst);
+                }
+            };
+            RenderCbGuard cbGuard(this->inRenderCb_);
+
             if (length <= 0) {
                 return AUDIO_DATA_CALLBACK_RESULT_VALID;
             }
@@ -505,28 +625,27 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
             if (frameBytes <= 0) {
                 return AUDIO_DATA_CALLBACK_RESULT_INVALID;
             }
-            if (seeking_.load()) {
+            if (seeking_.load(std::memory_order_seq_cst)) {
                 std::memset(buffer, 0, static_cast<size_t>(length));
                 return AUDIO_DATA_CALLBACK_RESULT_VALID;
             }
-            const float speed = speed_.load();
+            const float speed = speed_.load(std::memory_order_acquire);
             if (speed != 1.0f) {
                 this->produceSpeeded(static_cast<uint8_t *>(buffer), static_cast<size_t>(length),
                                      channels, fmtCopy, renderFmt == OutputFormat::F32LE);
                 return AUDIO_DATA_CALLBACK_RESULT_VALID;
             }
-            size_t n;
+            size_t n = 0;
             if (renderFmt == OutputFormat::F32LE) {
-                // F32 渲染:按输出帧数反推源字节数再读(修复旧实现按 F32 字节数读整型源的错位)
+                // F32 渲染:按输出帧数反推源字节数再读(全部使用预分配 renderTmp_,零堆分配)
                 const size_t outFrames = static_cast<size_t>(length) / (static_cast<size_t>(channels) * 4);
                 const size_t want = outFrames * static_cast<size_t>(frameBytes);
-                if (xfPending_.load()) {
+                const size_t capBytes = (renderTmp_.size() / static_cast<size_t>(frameBytes)) *
+                                        static_cast<size_t>(frameBytes);
+                const size_t safeWant = std::min(want, capBytes);
+                if (xfPending_.load(std::memory_order_acquire)) {
                     // crossfade 倒计时:旧流全量渲染,消费满 xfStartIn_ 后进入混音窗口。
-                    // 整型源先读入暂存再转 F32(原地扩容转换会覆写未读源字节,0.24.0 修复)
-                    if (renderTmp_.size() < want) {
-                        renderTmp_.resize(want);
-                    }
-                    n = ring_.read(renderTmp_.data(), want);
+                    n = ring_.read(renderTmp_.data(), safeWant);
                     if (n > 0) {
                         size_t frames = n / static_cast<size_t>(frameBytes);
                         size_t floatOut = frames * static_cast<size_t>(channels) * 4;
@@ -542,15 +661,14 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
                         const int64_t after = xfStartIn_.fetch_sub(static_cast<int64_t>(frames)) -
                                               static_cast<int64_t>(frames);
                         if (after <= 0) {
-                            xfPending_ = false;
-                            xfActive_ = true;
-                            framesConsumed_ = 0; // 新曲时间轴从混音起点起计
-                            pushEvent("{\"ev\":\"gaplessNext\"}");
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade fade start");
+                            xfPending_.store(false, std::memory_order_release);
+                            xfActive_.store(true, std::memory_order_release);
+                            framesConsumed_.store(0, std::memory_order_release); // 新曲时间轴从混音起点起计
+                            pushRtEvent(RtEvent::XF_FADE_START);
                         }
                     }
-                } else if (xfActive_.load()) {
-                    // 混音窗口:旧 ring_ 淡出 + 新 ring2_ 淡入;走完 promote(新曲接管 ring_)
+                } else if (xfActive_.load(std::memory_order_acquire)) {
+                    // 混音窗口:旧 ring_ 淡出 + 新 ring2_ 淡入;走完零拷贝切 xfDrainingRing2_
                     const size_t frames = this->xfMixRead(static_cast<uint8_t *>(buffer), outFrames, channels, fmtCopy);
                     if (dspActive()) {
                         timbrava::dspProcessInterleavedF32(reinterpret_cast<float *>(buffer), frames);
@@ -558,14 +676,36 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
                     timbrava::vizFeedF32(reinterpret_cast<float *>(buffer), frames, channels);
                     n = frames * static_cast<size_t>(channels) * 4;
                     framesConsumed_ += static_cast<int64_t>(frames);
-                } else {
-                    // 整型源先读入暂存再转 F32:原地扩容转换(S16/U8→F32 每样本 2/1 字节→4 字节)
-                    // 的写入会覆盖尚未读取的源字节,样本 1 起全为垃圾——电子音根因(0.24.0 修复)。
-                    // S32→F32 等宽原地虽恰好安全,统一走暂存消除隐式约束。
-                    if (renderTmp_.size() < want) {
-                        renderTmp_.resize(want);
+                } else if (xfDrainingRing2_.load(std::memory_order_acquire)) {
+                    // promote 后零拷贝接力:直读 sess->ring2 余量,读尽且 ring_ 预填就绪后无缝切回 ring_
+                    CrossfadeSession *sess = xfSessionPtr_.load(std::memory_order_seq_cst);
+                    size_t rawGot = 0;
+                    if (sess != nullptr) {
+                        rawGot = sess->ring2.read(renderTmp_.data(), safeWant);
+                        if (rawGot < safeWant && xfRingReady_.load(std::memory_order_acquire)) {
+                            const size_t tailGot = ring_.read(renderTmp_.data() + rawGot, safeWant - rawGot);
+                            rawGot += tailGot;
+                            xfDrainingRing2_.store(false, std::memory_order_release);
+                        }
+                    } else {
+                        xfDrainingRing2_.store(false, std::memory_order_release);
+                        rawGot = ring_.read(renderTmp_.data(), safeWant);
                     }
-                    n = ring_.read(renderTmp_.data(), want);
+                    if (rawGot > 0) {
+                        size_t frames = rawGot / static_cast<size_t>(frameBytes);
+                        size_t floatOut = frames * static_cast<size_t>(channels) * 4;
+                        timbrava::convertToInterleavedF32(renderTmp_.data(),
+                                                          frames * static_cast<size_t>(frameBytes), fmtCopy,
+                                                          reinterpret_cast<float *>(buffer));
+                        if (dspActive()) {
+                            timbrava::dspProcessInterleavedF32(reinterpret_cast<float *>(buffer), frames);
+                        }
+                        timbrava::vizFeedF32(reinterpret_cast<float *>(buffer), frames, channels);
+                        n = floatOut;
+                        framesConsumed_ += static_cast<int64_t>(frames);
+                    }
+                } else {
+                    n = ring_.read(renderTmp_.data(), safeWant);
                     if (n > 0) {
                         size_t frames = n / static_cast<size_t>(frameBytes);
                         size_t floatOut = frames * static_cast<size_t>(channels) * 4;
@@ -575,7 +715,6 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
                         if (dspActive()) {
                             timbrava::dspProcessInterleavedF32(reinterpret_cast<float *>(buffer), frames);
                         }
-                        // 频谱采集:DSP 之后(听到的内容),仅启用态计算(feed 内部检查)
                         timbrava::vizFeedF32(reinterpret_cast<float *>(buffer), frames, channels);
                         n = floatOut;
                         framesConsumed_ += static_cast<int64_t>(frames);
@@ -589,18 +728,21 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
                 consumeGaplessFrames(framesRead);
                 if (framesRead > 0) {
                     if (dspActive()) {
-                        // 播放中启用 DSP(PEQ/RG/平衡/跳过静音):整型直通流就地转 F32→DSP→回包,即时生效免重建输出
-                        const size_t totalSamples = static_cast<size_t>(framesRead) * static_cast<size_t>(channels);
-                        if (dspIntTmp_.size() < totalSamples) {
-                            dspIntTmp_.resize(totalSamples);
+                        // 播放中启用 DSP:整型直通流按预分配 dspIntTmp_ 分块就地转 F32→DSP→回包(零分配)
+                        const size_t capFrames = dspIntTmp_.size() / static_cast<size_t>(channels);
+                        size_t offsetFrames = 0;
+                        const size_t totalFrames = static_cast<size_t>(framesRead);
+                        while (offsetFrames < totalFrames && capFrames > 0) {
+                            const size_t chunkF = std::min(totalFrames - offsetFrames, capFrames);
+                            uint8_t *chunkPtr = static_cast<uint8_t *>(buffer) +
+                                                offsetFrames * static_cast<size_t>(frameBytes);
+                            timbrava::convertToInterleavedF32(chunkPtr, chunkF * static_cast<size_t>(frameBytes),
+                                                              fmtCopy, dspIntTmp_.data());
+                            timbrava::dspProcessInterleavedF32(dspIntTmp_.data(), chunkF);
+                            packF32ToInt(dspIntTmp_.data(), chunkF, channels, fmtCopy, chunkPtr);
+                            timbrava::vizFeedF32(dspIntTmp_.data(), chunkF, channels);
+                            offsetFrames += chunkF;
                         }
-                        timbrava::convertToInterleavedF32(static_cast<const uint8_t *>(buffer),
-                                                          static_cast<size_t>(framesRead) * static_cast<size_t>(frameBytes),
-                                                          fmtCopy, dspIntTmp_.data());
-                        timbrava::dspProcessInterleavedF32(dspIntTmp_.data(), static_cast<size_t>(framesRead));
-                        packF32ToInt(dspIntTmp_.data(), static_cast<size_t>(framesRead), channels, fmtCopy,
-                                     static_cast<uint8_t *>(buffer));
-                        timbrava::vizFeedF32(dspIntTmp_.data(), static_cast<size_t>(framesRead), channels);
                     } else {
                         // 比特完美整型直通路径同样采集(只读源缓冲,不动音频数据)
                         timbrava::vizFeedInt(static_cast<uint8_t *>(buffer),
@@ -610,14 +752,14 @@ bool Engine::openTrack(int fd, std::string *errMsg, TrackInfo *outInfo)
             }
             if (n < static_cast<size_t>(length)) {
                 std::memset(static_cast<uint8_t *>(buffer) + n, 0, static_cast<size_t>(length) - n);
-                if (!eof_.load()) {
+                if (!eof_.load(std::memory_order_acquire)) {
                     int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now().time_since_epoch())
                                       .count();
                     int64_t last = lastUnderrunMs_;
                     if (now - last > 2000) {
                         lastUnderrunMs_ = now;
-                        pushEvent("{\"ev\":\"underrun\"}");
+                        pushRtEvent(RtEvent::UNDERRUN);
                     }
                 }
             }
@@ -681,10 +823,7 @@ void Engine::stopTrack()
     nextDecoder_.reset(); // gapless 预排随当前曲一并废弃(含 IDLE 早退分支)
     hasNext_ = false;
     abortFadeLocked(false); // crossfade 过渡随 stop 一并中止(xf 线程 join、会话释放)
-    {
-        std::lock_guard<std::mutex> blk(boundsM_);
-        gaplessBounds_.clear();
-    }
+    clearGaplessBounds();
     curWrittenFrames_ = 0;
     if (mode_.load() == EngineMode::IDLE) {
         return;
@@ -743,12 +882,13 @@ void Engine::applySeek()
         return;
     }
     {
-        // crossfade:seek 即中止过渡。fade 已发声(Active)→ 时间轴属新曲,收编新曲解码器;
+        // crossfade:seek 即中止过渡。fade 已发声(Active/DrainingRing2)→ 时间轴属新曲,收编新曲解码器;
         // 仅排程(Pending)→ 时间轴仍属旧曲,维持旧解码器。
         std::lock_guard<std::mutex> lk(stateM_);
-        abortFadeLocked(xfActive_.load());
+        abortFadeLocked(xfActive_.load() || xfDrainingRing2_.load());
     }
-    seeking_ = true; // 渲染回调置零、不消费
+    seeking_.store(true, std::memory_order_seq_cst); // 渲染回调置零、不消费
+    waitRenderCbIdle();                              // 等正在运行的渲染回调退出后再安全 flush
     ring_.setWritable(false);
     ring_.flushAll();
     bool ok = false;
@@ -763,10 +903,7 @@ void Engine::applySeek()
     }
     framesConsumed_ = target;
     eof_ = false;
-    {
-        std::lock_guard<std::mutex> lk(boundsM_);
-        gaplessBounds_.clear(); // seek 打乱时间轴:放弃挂起的交接通知,重新记账
-    }
+    clearGaplessBounds(); // seek 打乱时间轴:放弃挂起的交接通知,重新记账
     curWrittenFrames_ = 0;
     ring_.reset();
     // 经原子代次通知渲染回调独占复位重采样缓冲,严禁在解码线程直接 clear resFifo_/resCarryBuf_
@@ -794,6 +931,7 @@ void Engine::decodeLoop()
 {
     std::vector<uint8_t> chunk(64 * 1024);
     while (!quit_.load()) {
+        cleanupDrainedSession();
         EngineMode m = mode_.load();
         if (m == EngineMode::IDLE) {
             std::unique_lock<std::mutex> lk(wakeM_);
@@ -820,6 +958,13 @@ void Engine::decodeLoop()
             // crossfade(0.23.0):启用且旧流余量足够时改走过渡——xf 线程解码新曲入 ring2_,
             // 渲染回调混音;窗口过小(<250ms)退回 gapless swap。倍速≠1 时两者均禁用。
             if (hasNext_.load()) {
+                // 若上一轮 crossfade 的 ring2 尾声尚未完全播完,短等后再进入下一轮交接
+                if (xfDrainingRing2_.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> wl(wakeM_);
+                    wakeCv_.wait_for(wl, std::chrono::milliseconds(10));
+                    continue;
+                }
+                cleanupDrainedSession();
                 std::lock_guard<std::mutex> lk(stateM_);
                 if (nextDecoder_ != nullptr && decoder_ != nullptr) {
                     if (speed_.load() == 1.0f) {
@@ -843,10 +988,7 @@ void Engine::decodeLoop()
                             continue;
                         }
                         // 记账:本曲实际写入 ring 的帧数 = 渲染到下曲交界的距离
-                        {
-                            std::lock_guard<std::mutex> lk(boundsM_);
-                            gaplessBounds_.push_back(curWrittenFrames_);
-                        }
+                        pushGaplessBound(curWrittenFrames_);
                         curWrittenFrames_ = 0;
                         decoder_ = std::move(nextDecoder_);
                         info_ = nextInfo_;
@@ -854,8 +996,8 @@ void Engine::decodeLoop()
                         eof_ = false;
                         hasNext_ = false;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG,
-                                     "gapless decoder swapped next_frames=%{public}lld pending_bounds=%{public}zu",
-                                     static_cast<long long>(info_.totalFrames), gaplessBounds_.size());
+                                     "gapless decoder swapped next_frames=%{public}lld",
+                                     static_cast<long long>(info_.totalFrames));
                         continue;
                     }
                     nextDecoder_.reset(); // 倍速:放弃无缝
@@ -863,12 +1005,12 @@ void Engine::decodeLoop()
                 }
                 continue;
             }
-            // crossfade 已排程/进行中:park 至 promote/abort,再收编新曲解码器续写 ring_
+            // crossfade 已排程/进行中:park 至 promote/abort,再异步接管新曲解码器并预填 ring_
             if (xfPending_.load() || xfActive_.load() || xfPromoted_.load()) {
                 while (!quit_.load() && (xfPending_.load() || xfActive_.load()) && !xfPromoted_.load()
                        && seekTargetFrames_.load() < 0) {
                     std::unique_lock<std::mutex> wl(wakeM_);
-                    wakeCv_.wait_for(wl, std::chrono::milliseconds(50), [this]() {
+                    wakeCv_.wait_for(wl, std::chrono::milliseconds(10), [this]() {
                         return quit_.load() || xfPromoted_.load() || seekTargetFrames_.load() >= 0 ||
                                (!xfPending_.load() && !xfActive_.load());
                     });
@@ -881,41 +1023,73 @@ void Engine::decodeLoop()
                     }
                     std::unique_ptr<IDecoder> inc;
                     if (sess != nullptr) {
-                        std::unique_lock<std::mutex> slk(sess->m);
-                        sess->cv.wait_for(slk, std::chrono::milliseconds(3000), [&]() {
-                            return quit_.load() || !sess->threadLive.load(std::memory_order_acquire) ||
-                                   sess->cancelled.load(std::memory_order_acquire);
-                        });
-                        if (!sess->threadLive.load(std::memory_order_acquire) &&
-                            !sess->cancelled.load(std::memory_order_acquire)) {
-                            inc = std::move(sess->decoder);
+                        // 停止 xfThread 写入(不清空 ring2 已缓冲数据,RT 正在无锁读完剩余 ~1s)
+                        sess->ring2.abort();
+                        {
+                            std::unique_lock<std::mutex> slk(sess->m);
+                            sess->cv.notify_all();
+                            sess->cv.wait_for(slk, std::chrono::milliseconds(3000), [&]() {
+                                return quit_.load() || !sess->threadLive.load(std::memory_order_acquire) ||
+                                       sess->cancelled.load(std::memory_order_acquire);
+                            });
+                            if (!sess->threadLive.load(std::memory_order_acquire) &&
+                                !sess->cancelled.load(std::memory_order_acquire)) {
+                                inc = std::move(sess->decoder);
+                            }
                         }
                     }
+                    // 等 RT 回调完全离开 xfActive_(此时 RT 仅读 sess->ring2,绝不碰 ring_)再安全清空旧 ring_
+                    waitRenderCbIdle();
+                    ring_.flushAll();
+                    ring_.reset();
+                    bool adopted = false;
                     {
-                        std::lock_guard<std::mutex> xlk(xfM_);
-                        if (xfSession_ == sess) {
-                            xfSession_.reset();
-                        }
-                    }
-                    if (inc != nullptr) {
                         std::lock_guard<std::mutex> lk(stateM_);
-                        if (mode_.load() != EngineMode::IDLE) {
+                        if (inc != nullptr && mode_.load() != EngineMode::IDLE) {
                             decoder_ = std::move(inc);
                             info_ = decoder_->info();
                             syncInfoAtomicsLocked();
                             curWrittenFrames_ = 0;
                             eof_ = false;
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG, "crossfade adopted by decode thread");
+                            adopted = true;
+                            // 预填最多 256KB 新曲后续帧到 ring_,确保 RT 读空 ring2 切回 ring_ 时无缝不断音
+                            const int chP = info_.channels > 0 ? info_.channels : 2;
+                            const int bpsP = fmt_ == OutputFormat::U8 ? 1 : fmt_ == OutputFormat::S16LE ? 2 : 4;
+                            const int64_t maxF = static_cast<int64_t>(chunk.size()) / (bpsP * chP);
+                            size_t prefilled = 0;
+                            while (prefilled < 256u * 1024u) {
+                                const int64_t gotP = decoder_->readFrames(chunk.data(), maxF, chunk.size());
+                                if (gotP <= 0) {
+                                    eof_ = true;
+                                    break;
+                                }
+                                curWrittenFrames_ += gotP;
+                                const size_t bP = static_cast<size_t>(gotP) * static_cast<size_t>(chP * bpsP);
+                                const size_t wP = ring_.write(chunk.data(), bP);
+                                prefilled += wP;
+                                if (wP < bP) {
+                                    break;
+                                }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0, LOG_TAG,
+                                         "crossfade adopted by decode thread prefilled=%{public}zu", prefilled);
                         }
                     }
-                    xfEngaged_ = false;
-                    // ★ 复位 promote 标记:否则新曲自身的 EOF 会再次误入本分支,
-                    // end 事件永不发出(0.23.0 实测 crossfade 后队列卡死不推进的根因)
-                    xfPromoted_ = false;
+                    {
+                        std::lock_guard<std::mutex> xlk(xfM_);
+                        if (xfSession_ == sess) {
+                            xfDrainingSession_ = std::move(xfSession_);
+                        }
+                    }
+                    // 通知 RT 回调:ring_ 已就绪,读空 sess->ring2 后立即切回 ring_
+                    xfRingReady_.store(true, std::memory_order_release);
+                    xfEngaged_.store(false, std::memory_order_release);
+                    xfPromoted_.store(false, std::memory_order_release);
+                    (void)adopted;
                 }
                 continue;
             }
-            if (ring_.sizeLocked() == 0) {
+            if (ring_.sizeLocked() == 0 && !xfDrainingRing2_.load(std::memory_order_acquire)) {
                 // 倍速时等渲染线程把重采样尾部播完再发 end(否则最多截尾 ~1s)
                 if (speed_.load() != 1.0f && !resDrained_.load()) {
                     std::unique_lock<std::mutex> lk(wakeM_);
@@ -1041,7 +1215,7 @@ void Engine::setSpeed(float speed)
     if (clamped != 1.0f) {
         // 倍速≠1 与 crossfade 互斥:先中止过渡并请求渲染线程复位重采样,再发布新倍速
         std::lock_guard<std::mutex> lk(stateM_);
-        const bool adopted = abortFadeLocked(xfActive_.load());
+        const bool adopted = abortFadeLocked(xfActive_.load() || xfDrainingRing2_.load());
         if (adopted || prev == 1.0f) {
             requestResamplerReset(framesConsumed_.load(std::memory_order_acquire));
         }

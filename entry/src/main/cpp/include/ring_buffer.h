@@ -1,9 +1,12 @@
-// SPSC 环形字节缓冲:解码线程单写,渲染回调单读。
-// 写侧阻塞(背压),读侧非阻塞(实时回调)。flush 由 seek 在互斥锁下执行。
+// 无锁 SPSC 环形字节缓冲:解码线程单写,渲染回调单读。
+// 读侧完全无锁(wait-free,零 mutex/cv/syscall,适配 OHAudio 实时渲染回调);
+// 写侧满时短睡背压(条件变量仅用于写侧与 abort/setWritable 控制唤醒,读侧绝不触碰)。
 #ifndef TIMBRAVA_RING_BUFFER_H
 #define TIMBRAVA_RING_BUFFER_H
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -14,121 +17,137 @@ namespace timbrava {
 
 class RingBuffer {
 public:
-    explicit RingBuffer(size_t capacity) : buf_(capacity) {}
+    explicit RingBuffer(size_t capacity) : cap_(roundUpPow2(capacity)), buf_(cap_) {}
 
-    // 阻塞写:直到 len 全部写入或 abortRequested()。返回实际写入字节数。
+    // 阻塞写(解码/预热线程):直到 len 全部写入或 abort/不可写。返回实际写入字节数。
     size_t write(const uint8_t *data, size_t len) {
-        std::unique_lock<std::mutex> lk(m_);
+        if (data == nullptr || len == 0) {
+            return 0;
+        }
         size_t written = 0;
+        const size_t mask = cap_ - 1;
         while (written < len) {
-            spaceCv_.wait(lk, [this, &written, &len] {
-                return aborted_ || freeSpace() >= chunkAvail(written, len) || !writable_;
-            });
-            if (aborted_ || !writable_) {
+            if (aborted_.load(std::memory_order_acquire) || !writable_.load(std::memory_order_acquire)) {
                 break;
             }
-            size_t n = std::min({len - written, freeSpace(), contiguousTail()});
-            if (n == 0) {
-                // 环绕满读侧未追平:极小概率,短暂让出再试
-                dataCv_.wait_for(lk, std::chrono::milliseconds(5));
+            const uint64_t r = readPos_.load(std::memory_order_acquire);
+            const uint64_t w = writePos_.load(std::memory_order_relaxed);
+            const uint64_t free = static_cast<uint64_t>(cap_) - (w - r);
+            if (free == 0) {
+                std::unique_lock<std::mutex> lk(waitM_);
+                waitCv_.wait_for(lk, std::chrono::milliseconds(2), [this]() {
+                    if (aborted_.load(std::memory_order_acquire) || !writable_.load(std::memory_order_acquire)) {
+                        return true;
+                    }
+                    const uint64_t cr = readPos_.load(std::memory_order_acquire);
+                    const uint64_t cw = writePos_.load(std::memory_order_relaxed);
+                    return (static_cast<uint64_t>(cap_) - (cw - cr)) > 0;
+                });
                 continue;
             }
-            size_t tail = buf_.size() - (writePos_ % buf_.size());
-            size_t first = std::min(n, tail);
-            std::memcpy(buf_.data() + (writePos_ % buf_.size()), data + written, first);
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(len - written, free));
+            const size_t tail = static_cast<size_t>(w) & mask;
+            const size_t first = std::min(n, cap_ - tail);
+            std::memcpy(buf_.data() + tail, data + written, first);
             if (n > first) {
                 std::memcpy(buf_.data(), data + written + first, n - first);
             }
-            writePos_ += n;
+            writePos_.store(w + n, std::memory_order_release);
             written += n;
-            dataCv_.notify_all();
         }
         return written;
     }
 
-    // 非阻塞读(渲染回调线程),返回实际读取字节数。
-    size_t read(uint8_t *out, size_t len) {
-        std::lock_guard<std::mutex> lk(m_);
-            size_t n = std::min(len, writePos_ - readPos_);
-        if (n == 0) {
+    // 非阻塞无锁读(实时渲染回调线程):零 mutex / 零 syscall / 零内存分配。
+    size_t read(uint8_t *out, size_t len) noexcept {
+        if (out == nullptr || len == 0) {
             return 0;
         }
-        size_t head = readPos_ % buf_.size();
-        size_t tail = buf_.size() - head;
-        size_t first = std::min(n, tail);
+        const uint64_t r = readPos_.load(std::memory_order_relaxed);
+        const uint64_t w = writePos_.load(std::memory_order_acquire);
+        const uint64_t avail = w - r;
+        if (avail == 0) {
+            return 0;
+        }
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, avail));
+        const size_t mask = cap_ - 1;
+        const size_t head = static_cast<size_t>(r) & mask;
+        const size_t first = std::min(n, cap_ - head);
         std::memcpy(out, buf_.data() + head, first);
         if (n > first) {
             std::memcpy(out + first, buf_.data(), n - first);
         }
-        readPos_ += n;
-        spaceCv_.notify_all();
+        readPos_.store(r + n, std::memory_order_release);
         return n;
     }
 
-    // seek 时清空缓冲(内部加锁,渲染回调的读与它互斥)。
+    // 清空缓冲:调用方必须保证读写双方均已静默(seek/stop 或已等待渲染回调退出当前帧)。
     void flushAll() {
-        std::lock_guard<std::mutex> lk(m_);
-        readPos_ = writePos_ = 0;
-        spaceCv_.notify_all();
-        dataCv_.notify_all();
+        readPos_.store(0, std::memory_order_release);
+        writePos_.store(0, std::memory_order_release);
+        notifyWaiter();
     }
 
-    size_t capacity() const { return buf_.size(); }
+    size_t capacity() const noexcept { return cap_; }
 
     void abort() {
-        std::lock_guard<std::mutex> lk(m_);
-        aborted_ = true;
-        spaceCv_.notify_all();
-        dataCv_.notify_all();
+        aborted_.store(true, std::memory_order_release);
+        notifyWaiter();
     }
 
     void reset() {
-        std::lock_guard<std::mutex> lk(m_);
-        aborted_ = false;
-        writable_ = true;
-        readPos_ = writePos_ = 0;
-        spaceCv_.notify_all();
-        dataCv_.notify_all();
+        aborted_.store(false, std::memory_order_release);
+        writable_.store(true, std::memory_order_release);
+        readPos_.store(0, std::memory_order_release);
+        writePos_.store(0, std::memory_order_release);
+        notifyWaiter();
     }
 
     // 解码线程在 pause / 停止时挂起写入
     void setWritable(bool w) {
-        std::lock_guard<std::mutex> lk(m_);
-        writable_ = w;
-        spaceCv_.notify_all();
+        writable_.store(w, std::memory_order_release);
+        notifyWaiter();
     }
 
-    // 缓冲字节数(锁内精确)
-    size_t sizeLocked() {
-        std::lock_guard<std::mutex> lk(m_);
-        return writePos_ - readPos_;
+    // 当前可读字节数(无锁精确快照)
+    size_t sizeLocked() const noexcept {
+        const uint64_t w = writePos_.load(std::memory_order_acquire);
+        const uint64_t r = readPos_.load(std::memory_order_acquire);
+        return w >= r ? static_cast<size_t>(w - r) : 0;
     }
 
     void waitDrainedOrSpace(int timeoutMs) {
-        std::unique_lock<std::mutex> lk(m_);
-        spaceCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs));
+        std::unique_lock<std::mutex> lk(waitM_);
+        waitCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs));
     }
 
 private:
-    size_t freeSpace() const { return buf_.size() - (writePos_ - readPos_); }
-    size_t contiguousTail() const {
-        size_t mod = writePos_ % buf_.size();
-        size_t head = readPos_ % buf_.size();
-        if (writePos_ == readPos_) {
-            return buf_.size() - head; // 空:可整段写
+    static size_t roundUpPow2(size_t n) noexcept {
+        if (n < 4096) {
+            return 4096;
         }
-        return mod >= head ? buf_.size() - mod : head - mod;
+        size_t p = 1;
+        while (p < n && p <= (SIZE_MAX >> 1)) {
+            p <<= 1;
+        }
+        return p;
     }
-    size_t chunkAvail(size_t written, size_t len) const { return std::min<size_t>(64 * 1024, len - written); }
 
+    void notifyWaiter() {
+        {
+            std::lock_guard<std::mutex> lk(waitM_);
+        }
+        waitCv_.notify_all();
+    }
+
+    size_t cap_;
     std::vector<uint8_t> buf_;
-    mutable std::mutex m_;
-    std::condition_variable spaceCv_;
-    std::condition_variable dataCv_;
-    uint64_t readPos_ = 0;
-    uint64_t writePos_ = 0;
-    bool aborted_ = false;
-    bool writable_ = true;
+    alignas(64) std::atomic<uint64_t> readPos_{0};
+    alignas(64) std::atomic<uint64_t> writePos_{0};
+    std::atomic<bool> aborted_{false};
+    std::atomic<bool> writable_{true};
+    std::mutex waitM_;
+    std::condition_variable waitCv_;
 };
 
 } // namespace timbrava

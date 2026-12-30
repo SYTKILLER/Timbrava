@@ -4,20 +4,140 @@
 # For more details, see
 #   https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/source-obfuscation
 
-# Obfuscation options:
-# -disable-obfuscation: disable all obfuscations
-# -enable-property-obfuscation: obfuscate the property names
-# -enable-toplevel-obfuscation: obfuscate the names in the global scope
-# -compact: remove unnecessary blank spaces and all line feeds
-# -remove-log: remove all console.* statements
-# -print-namecache: print the name cache that contains the mapping from the old names to new names
-# -apply-namecache: reuse the given cache file
-
-# Keep options:
-# -keep-property-name: specifies property names that you want to keep
-# -keep-global-name: specifies names that you want to keep in the global scope
-
 -enable-property-obfuscation
 -enable-toplevel-obfuscation
 -enable-filename-obfuscation
 -enable-export-obfuscation
+
+# 1. router_map.json 注册的全部 @Builder 入口函数(系统路由按全局符号名查找)
+-keep-global-name
+FullPlayerBuilder
+SongListBuilder
+AboutBuilder
+SearchBuilder
+QueueBoardBuilder
+EqualizerBuilder
+LyricsEditorBuilder
+TagEditorBuilder
+DuplicatesBuilder
+PlayHistoryBuilder
+SmartPlEditorBuilder
+DrivingModeBuilder
+LibraryManageBuilder
+SettingsBuilder
+
+# 2. NAPI 导出方法、跨层 DTO、服务卡片 LocalStorageProp / postCardAction、
+#    JSON 备份/智能歌单规则/EQ 预设/外部 API 序列化字段
+-keep-property-name
+# NAPI timbrava_core 导出函数
+openFd
+openNextFd
+clearNextTrack
+play
+pause
+stop
+seek
+setVolume
+getPosition
+getDuration
+pollEvents
+shutdown
+chmodPath
+setPeqEnabled
+setPeqBand
+setReplayGain
+setSpeed
+setSkipSilence
+setBalance
+setCrossfade
+vizSetEnabled
+vizPoll
+analyzeFd
+envelopeFd
+writeFlacTags
+hashFd
+fingerprintFd
+# NAPI 返回值与事件 JSON 字段
+ok
+msg
+sampleRate
+channels
+bitDepth
+dsdRate
+totalFrames
+codec
+rmsDb
+peak
+durationMs
+data
+frameId
+bands
+ev
+force
+hint
+src
+code
+ms
+# 服务卡片 LocalStorageProp & postCardAction & EntryAbility.callee
+title
+artist
+playing
+hasSong
+action
+abilityName
+params
+method
+cardCmd
+# BackupService v2 / SmartPlRule / LrcLib / GitHub Release JSON 字段
+kind
+version
+settings
+playlists
+smartPlaylists
+favorites
+queues
+eqPresets
+eqAssigns
+playStats
+playHistory
+trackPos
+lyricsCache
+blacklist
+name
+songs
+items
+activeIndex
+repeatMode
+shuffled
+target
+playCount
+lastPlayed
+totalMs
+playedAt
+msPlayed
+posMs
+updatedAt
+lrc
+source
+offsetMs
+path
+fp
+hash
+cueStartMs
+type
+field
+op
+value
+logic
+rules
+limit
+sortBy
+sortDesc
+tag_name
+html_url
+syncedLyrics
+plainLyrics
+trackName
+artistName
+albumName
+duration

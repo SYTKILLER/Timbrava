@@ -2,7 +2,7 @@
 // 主通道 window.on('windowSizeChange')(官方 bpta-multi-device-responsive-layout 推荐),防抖=值无变化不写;
 // avoidAreaChange(旋转/折叠必触发)作双保险由 AppTheme.watchAvoidAreas 回调里调 recompute。
 // foldStatusChange 只做悬停态功能分支(foldHover token),不参与布局判定(官方 screen-diff 结论)。
-import { display, window } from '@kit.ArkUI';
+import { display, UIContext, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const TAG = '[Timbrava][Breakpoint]';
@@ -12,31 +12,99 @@ export class Breakpoint {
   private static inited: boolean = false;
   private static lastWVp: number = -1;
   private static lastHover: boolean = false;
+  private static mainWin: window.Window | null = null;
+  private static uiCtx: UIContext | null = null;
+  private static winSizeCb: ((sz: window.Size) => void) | null = null;
+  private static foldCb: ((st: display.FoldStatus) => void) | null = null;
 
   // EntryAbility.onWindowStageCreate(loadContent 回调内)调用
   static init(mainWindow: window.Window): void {
     if (Breakpoint.inited) {
-      return;
+      Breakpoint.dispose();
     }
     Breakpoint.inited = true;
+    Breakpoint.mainWin = mainWindow;
+    try {
+      Breakpoint.uiCtx = mainWindow.getUIContext();
+    } catch (e) {
+      Breakpoint.uiCtx = null;
+    }
     Breakpoint.recompute(mainWindow);
     try {
-      mainWindow.on('windowSizeChange', (_sz: window.Size): void => {
+      Breakpoint.winSizeCb = (_sz: window.Size): void => {
         Breakpoint.recompute(mainWindow);
-      });
+      };
+      mainWindow.on('windowSizeChange', Breakpoint.winSizeCb);
     } catch (e) {
+      Breakpoint.winSizeCb = null;
       hilog.warn(DOMAIN, TAG, 'windowSizeChange watch fail %{public}s', (e as Error).message);
     }
     if (display.isFoldable()) {
       Breakpoint.syncFoldHover();
       try {
-        display.on('foldStatusChange', (_st: display.FoldStatus): void => {
+        Breakpoint.foldCb = (_st: display.FoldStatus): void => {
           Breakpoint.syncFoldHover();
-        });
+        };
+        display.on('foldStatusChange', Breakpoint.foldCb);
       } catch (e) {
+        Breakpoint.foldCb = null;
         hilog.warn(DOMAIN, TAG, 'foldStatusChange watch fail %{public}s', (e as Error).message);
       }
     }
+  }
+
+  // 窗口销毁时解绑全部监听器,避免 WindowStage 重建造成重复注册与引用泄漏
+  static dispose(): void {
+    if (Breakpoint.mainWin !== null && Breakpoint.winSizeCb !== null) {
+      try {
+        Breakpoint.mainWin.off('windowSizeChange', Breakpoint.winSizeCb);
+      } catch (e) {
+      }
+    }
+    if (Breakpoint.foldCb !== null) {
+      try {
+        display.off('foldStatusChange', Breakpoint.foldCb);
+      } catch (e) {
+      }
+    }
+    Breakpoint.winSizeCb = null;
+    Breakpoint.foldCb = null;
+    Breakpoint.mainWin = null;
+    Breakpoint.uiCtx = null;
+    Breakpoint.inited = false;
+    Breakpoint.lastWVp = -1;
+  }
+
+  // 窗口级 px -> vp 换算(优先当前窗口 UIContext.px2vp,规避废弃 display.getDefaultDisplaySync)
+  static pxToVp(px: number, win?: window.Window): number {
+    try {
+      if (win !== undefined) {
+        return win.getUIContext().px2vp(px);
+      }
+      if (Breakpoint.uiCtx !== null) {
+        return Breakpoint.uiCtx.px2vp(px);
+      }
+    } catch (e) {
+      // 回落 displayId / 缓存密度
+    }
+    const d = Breakpoint.currentDensity(win);
+    return px / d;
+  }
+
+  private static currentDensity(win?: window.Window): number {
+    const targetWin = win ?? Breakpoint.mainWin;
+    if (targetWin !== null) {
+      try {
+        const displayId = targetWin.getWindowProperties().displayId;
+        const d = display.getDisplayByIdSync(displayId).densityPixels;
+        if (d > 0) {
+          return d;
+        }
+      } catch (e) {
+      }
+    }
+    const cached = AppStorage.get<number>('winDensity') ?? 0;
+    return cached > 0 ? cached : 3;
   }
 
   // 窗口宽 vp → 断点 tokens(写 AppStorage,@StorageProp 消费)。
@@ -47,15 +115,17 @@ export class Breakpoint {
       const drawable = props.drawableRect;
       const rect = (drawable !== undefined && drawable !== null && drawable.width > 0)
         ? drawable : props.windowRect;
-      const density = display.getDefaultDisplaySync().densityPixels;
-      const d = density > 0 ? density : 3;
-      const wVp = rect.width / d;
+      const wVp = Breakpoint.pxToVp(rect.width, mainWindow);
+      const hVp = Breakpoint.pxToVp(rect.height, mainWindow);
+      if (wVp > 0 && rect.width > 0) {
+        AppStorage.setOrCreate('winDensity', rect.width / wVp);
+      }
       if (Math.abs(wVp - Breakpoint.lastWVp) < 0.5 && Breakpoint.lastWVp >= 0) {
-        return; // 防抖:拖拽每帧触发,值未变不重写(避免全页重布局)
+        AppStorage.setOrCreate('winHVp', Math.round(hVp));
+        return; // 防抖:拖拽每帧触发,值未变不重写断点(避免全页重布局)
       }
       Breakpoint.lastWVp = wVp;
       const bp = wVp >= 1440 ? 'xl' : wVp >= 840 ? 'lg' : wVp >= 600 ? 'md' : 'sm';
-      const hVp = rect.height / d;
       AppStorage.setOrCreate('winWVp', Math.round(wVp));
       AppStorage.setOrCreate('winHVp', Math.round(hVp));
       AppStorage.setOrCreate('bp', bp);
@@ -90,9 +160,7 @@ export class Breakpoint {
       const region = display.getCurrentFoldCreaseRegion();
       const rects = region.creaseRects;
       if (rects.length > 0) {
-        const density = display.getDefaultDisplaySync().densityPixels;
-        const d = density > 0 ? density : 3;
-        return rects[0].top / d;
+        return Breakpoint.pxToVp(rects[0].top);
       }
     } catch (e) {
       // 回落 0

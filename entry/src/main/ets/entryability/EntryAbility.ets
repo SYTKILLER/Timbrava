@@ -320,6 +320,7 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate('hashVer', 0);
     AppStorage.setOrCreate('prefThemeMode', 'system');
     AppStorage.setOrCreate('themePageBg', '');
+    AppStorage.setOrCreate('appForeground', true);
     PlayerController.get().init(this.context).then(async (): Promise<void> => {
       hilog.info(DOMAIN, TAG, 'controller ready');
       AppTheme.apply(this.context);
@@ -409,14 +410,18 @@ export default class EntryAbility extends UIAbility {
 
   onWindowStageDestroy(): void {
     hilog.info(DOMAIN, TAG, 'onWindowStageDestroy');
+    Breakpoint.dispose();
+    AppTheme.unwatchAvoidAreas();
   }
 
   onForeground(): void {
     hilog.info(DOMAIN, TAG, 'onForeground');
+    AppStorage.setOrCreate('appForeground', true);
   }
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, 'onBackground');
+    AppStorage.setOrCreate('appForeground', false);
     PlayerController.get().persistAll();
   }
 }

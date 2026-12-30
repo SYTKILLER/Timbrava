@@ -118,12 +118,15 @@ export struct AboutDest {
         return;
       }
       const data = JSON.parse(resp.result as string) as ReleaseInfo;
-      const latest = data.tag_name.replace(/^v/i, '');
-      hilog.info(DOMAIN, TAG, 'check update latest=%{public}s url=%{public}s', latest, data.html_url);
+      const latest = (data.tag_name ?? '').replace(/^v/i, '');
+      const url = typeof data.html_url === 'string' ? data.html_url.trim() : '';
+      const safeUrl = url.startsWith('https://github.com/SYTKILLER/Timbrava/')
+        ? url : 'https://github.com/SYTKILLER/Timbrava/releases';
+      hilog.info(DOMAIN, TAG, 'check update latest=%{public}s url=%{public}s', latest, safeUrl);
       if (this.newerThan(latest, this.versionName)) {
         this.getUIContext().showAlertDialog({
           title: L($r('app.string.new_version_found'), latest),
-          message: data.html_url,
+          message: safeUrl,
           primaryButton: {
             value: $r('app.string.cancel'),
             action: (): void => {
@@ -132,12 +135,12 @@ export struct AboutDest {
           secondaryButton: {
             value: $r('app.string.view_release'),
             action: (): void => {
-              // 系统浏览器打开发布页(openLink 在当前 SDK 不可用)
+              // 系统浏览器打开发布页(已校验 GitHub HTTPS 域名白名单)
               const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
               const want: Want = {
                 action: 'ohos.want.action.viewData',
                 entities: ['entity.system.browsable'],
-                uri: data.html_url
+                uri: safeUrl
               };
               ctx.startAbility(want).catch((e: Error): void => {
                 hilog.warn(DOMAIN, TAG, 'open release fail %{public}s', e.message);

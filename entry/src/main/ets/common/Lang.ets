@@ -16,16 +16,21 @@ export function L(res: Resource, ...params: Array<string | number>): string {
   if (ctx === null) {
     return '';
   }
-  let out = '';
+  let tmpl = '';
   try {
-    out = ctx.resourceManager.getStringSync(res);
+    tmpl = ctx.resourceManager.getStringSync(res);
   } catch (e) {
     return '';
   }
+  if (params.length === 0) {
+    return tmpl;
+  }
+  // 单遍前向游标替换:防止参数值中含 %s/%d 被后续参数二次替换注入
+  const parts: string[] = [];
+  let cursor = 0;
   for (const p of params) {
-    const v = String(p);
-    const idxS = out.indexOf('%s');
-    const idxD = out.indexOf('%d');
+    const idxS = tmpl.indexOf('%s', cursor);
+    const idxD = tmpl.indexOf('%d', cursor);
     let idx = -1;
     if (idxS >= 0 && idxD >= 0) {
       idx = Math.min(idxS, idxD);
@@ -37,7 +42,10 @@ export function L(res: Resource, ...params: Array<string | number>): string {
     if (idx < 0) {
       break; // 占位符耗尽,剩余参数忽略
     }
-    out = out.substring(0, idx) + v + out.substring(idx + 2);
+    parts.push(tmpl.substring(cursor, idx));
+    parts.push(String(p));
+    cursor = idx + 2;
   }
-  return out;
+  parts.push(tmpl.substring(cursor));
+  return parts.join('');
 }

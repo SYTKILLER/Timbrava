@@ -21,7 +21,6 @@ export struct PlayerBar {
   @State dragging: boolean = false; // 拖动中镜像不回写(防 seek 抖动)
   @State dragPos: number = 0;
   @State hoverRow: boolean = false;
-  private posTimer: number = -1;
 
   onChange(): void {
     this.refresh();
@@ -29,18 +28,6 @@ export struct PlayerBar {
 
   aboutToAppear(): void {
     this.refresh();
-    this.posTimer = setInterval((): void => {
-      if (!this.dragging && PlayerController.get().isPlaying) {
-        this.pos = PlayerController.get().positionMs;
-      }
-    }, 500) as number;
-  }
-
-  aboutToDisappear(): void {
-    if (this.posTimer >= 0) {
-      clearInterval(this.posTimer);
-      this.posTimer = -1;
-    }
   }
 
   private refresh(): void {
@@ -50,7 +37,9 @@ export struct PlayerBar {
     this.artist = s !== null ? s.displayArtist() : '';
     this.art = s !== null ? s.artPath : '';
     this.playing = PlayerController.get().isPlaying;
-    this.pos = PlayerController.get().positionMs;
+    if (!this.dragging) {
+      this.pos = PlayerController.get().positionMs;
+    }
     this.dur = PlayerController.get().durationMs;
   }
 
@@ -69,7 +58,6 @@ export struct PlayerBar {
             .height(42)
             .borderRadius(8)
             .objectFit(ImageFit.Cover)
-            .syncLoad(true)
         } else {
           Column() {
             SymbolGlyph($r('sys.symbol.music_note_list'))

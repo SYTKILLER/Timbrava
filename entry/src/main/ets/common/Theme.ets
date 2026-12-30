@@ -1,7 +1,7 @@
 // 主题应用:跟随系统/浅色/深色。
 // 0.15.0:AMOLED 纯黑覆盖位随功能一并移除(themePageBg 恒空串,页面回退资源色)。
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
-import { window, display } from '@kit.ArkUI';
+import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { SettingsService, ThemeMode } from '../service/SettingsService';
 import { Breakpoint } from './Breakpoint';
@@ -13,6 +13,8 @@ export class AppTheme {
   // 再入哨兵:setColorMode 会同步/异步触发 onConfigurationUpdate,
   // 若回调里再走 apply→setColorMode 就是无限递归(0.14.0 首验 jscrash 栈溢出实证)。
   private static inSetColorMode: boolean = false;
+  private static watchedWin: window.Window | null = null;
+  private static avoidCb: ((data: window.AvoidAreaOptions) => void) | null = null;
 
   static apply(ctx: common.UIAbilityContext | null): void {
     const mode = SettingsService.get().themeMode;
@@ -60,9 +62,8 @@ export class AppTheme {
       const win = await window.getLastWindow(ctx);
       const sys = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const nav = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const density = display.getDefaultDisplaySync().densityPixels;
-      fallback.topVp = sys.topRect.height / (density > 0 ? density : 3);
-      fallback.bottomVp = Math.max(nav.bottomRect.height / (density > 0 ? density : 3), 28);
+      fallback.topVp = Breakpoint.pxToVp(sys.topRect.height, win);
+      fallback.bottomVp = Math.max(Breakpoint.pxToVp(nav.bottomRect.height, win), 28);
     } catch (e) {
       // 保持回退值
     }
@@ -82,25 +83,39 @@ export class AppTheme {
       if (ctx === null) {
         return;
       }
+      AppTheme.unwatchAvoidAreas();
       window.getLastWindow(ctx).then((win: window.Window): void => {
-        win.on('avoidAreaChange', (data: window.AvoidAreaOptions): void => {
+        AppTheme.unwatchAvoidAreas();
+        const cb = (data: window.AvoidAreaOptions): void => {
           // 双保险:旋转/折叠时 avoidAreaChange 与 windowSizeChange 并发,断点同步重算(0.22.0)
           Breakpoint.recompute(win);
-          const density = display.getDefaultDisplaySync().densityPixels;
-          const d = density > 0 ? density : 3;
           if (data.type === window.AvoidAreaType.TYPE_SYSTEM) {
-            const topVp = data.area.topRect.height / d;
+            const topVp = Breakpoint.pxToVp(data.area.topRect.height, win);
             AppStorage.setOrCreate('topSafeVp', topVp);
             hilog.info(DOMAIN, TAG, 'avoidArea top=%{public}d', Math.round(topVp));
           } else if (data.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
-            const bottomVp = Math.max(data.area.bottomRect.height / d, 28);
+            const bottomVp = Math.max(Breakpoint.pxToVp(data.area.bottomRect.height, win), 28);
             AppStorage.setOrCreate('bottomSafeVp', bottomVp);
           }
-        });
+        };
+        AppTheme.watchedWin = win;
+        AppTheme.avoidCb = cb;
+        win.on('avoidAreaChange', cb);
       });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'watchAvoidAreas fail %{public}s', (e as Error).message);
     }
+  }
+
+  static unwatchAvoidAreas(): void {
+    if (AppTheme.watchedWin !== null && AppTheme.avoidCb !== null) {
+      try {
+        AppTheme.watchedWin.off('avoidAreaChange', AppTheme.avoidCb);
+      } catch (e) {
+      }
+    }
+    AppTheme.watchedWin = null;
+    AppTheme.avoidCb = null;
   }
 }
 

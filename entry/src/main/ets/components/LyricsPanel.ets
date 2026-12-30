@@ -7,7 +7,6 @@
 import { findActiveLineIndex, LyricWord, ParsedLyrics, parseLrc } from '../data/lyrics/LyricsParser';
 import { PlayerController } from '../service/PlayerController';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { display } from '@kit.ArkUI';
 
 const TAG = '[Timbrava][LyricsPanel]';
 const DOMAIN = 0x0001;
@@ -25,7 +24,6 @@ export struct LyricsPanel {
   private txtCtrl: TextController = new TextController();
   private parsed: ParsedLyrics | null = null;
   private parsedFor: string = '';
-  private density: number = 3.25; // px per vp(aboutToAppear 实测)
 
   onPosChanged(): void {
     this.posMs = Math.round(PlayerController.get().positionMs);
@@ -56,10 +54,6 @@ export struct LyricsPanel {
   }
 
   aboutToAppear(): void {
-    try {
-      this.density = display.getDefaultDisplaySync().densityPixels;
-    } catch (e) {
-    }
     this.posMs = Math.round(PlayerController.get().positionMs);
     this.updateActive(this.posMs);
   }
@@ -197,7 +191,8 @@ export struct LyricsPanel {
     let charPos = -1;
     try {
       const lm: LayoutManager = this.txtCtrl.getLayoutManager();
-      const p = lm.getCharacterPositionAtCoordinate(e.x * this.density, e.y * this.density);
+      const uiCtx = this.getUIContext();
+      const p = lm.getCharacterPositionAtCoordinate(uiCtx.vp2px(e.x), uiCtx.vp2px(e.y));
       if (p !== undefined) {
         charPos = this.toCharIndex(p.position, full);
       }

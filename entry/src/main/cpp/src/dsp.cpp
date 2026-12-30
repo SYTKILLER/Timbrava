@@ -39,7 +39,7 @@ constexpr double kPi = 3.14159265358979323846; // RBJ 公式用
 // 0 dB 时 peak 为精确恒等,Q 不影响直通特性。
 constexpr float kDefaultPeqQ = 4.318f;
 // 低于约 -300 dBFS 视为静音,冲洗 denormal(见 biquadTick)。
-constexpr float kDenormalFloor = 1e-30f;
+constexpr double kDenormalFloor = 1e-30;
 
 // 默认 31 个中心频率:f(i) = 20·800^(i/30),即 20Hz~16kHz 几何均分。
 const float *defaultPeqFreqs() {
@@ -106,8 +106,8 @@ struct DspParams {
     DspParams() { // 初始即恒等:全段直通、增益 1,未配置时逐位透明
         for (int b = 0; b < kPeqBandCount; ++b) {
             identity[b] = true;
-            coeffs[b][0] = 1.0f;
-            coeffs[b][1] = coeffs[b][2] = coeffs[b][3] = coeffs[b][4] = 0.0f;
+            coeffs[b][0] = 1.0;
+            coeffs[b][1] = coeffs[b][2] = coeffs[b][3] = coeffs[b][4] = 0.0;
         }
     }
 
@@ -124,17 +124,17 @@ struct DspParams {
     bool balanceActive = false; // balance≠0 或 mono → 平衡阶段参与处理
 
     bool identity[kPeqBandCount] = {};        // 该段是否恒等(可跳过)
-    float coeffs[kPeqBandCount][kCoeffsPerBand] = {};
+    double coeffs[kPeqBandCount][kCoeffsPerBand] = {};
 };
 
 // ---------------- RBJ Audio EQ Cookbook 双二阶系数 ----------------
 
 // 公式逐条抄录自:Robert Bristow-Johnson, "Cookbook formulae for audio EQ
 // biquad filter coefficients"(Peaking EQ / LowShelf / HighShelf / LPF /
-// HPF 各小节),输出按 a0 归一化。内部用 double 计算以压低低频 / 高 Q 段的
-// 系数量化误差,再存为 float 供音频线程使用。
+// HPF 各小节),输出按 a0 归一化。全程使用 double 精度计算并保持 double 存储,
+// 压低低频(20Hz @ 192kHz) / 高 Q 段的系数量化误差。
 // out = {b0, b1, b2, a1, a2};参数越界一律钳位,保证系数有限、滤波器稳定。
-void rbjBiquad(const BandSpec &s, int sampleRate, float out[kCoeffsPerBand]) {
+void rbjBiquad(const BandSpec &s, int sampleRate, double out[kCoeffsPerBand]) {
     const double fs = (sampleRate >= 8000) ? static_cast<double>(sampleRate) : 48000.0;
 
     double f0 = static_cast<double>(s.freq);
@@ -207,23 +207,23 @@ void rbjBiquad(const BandSpec &s, int sampleRate, float out[kCoeffsPerBand]) {
         a2 = 1.0 - alpha;
         break;
     default: // 未知类型:恒等直通(防御)
-        out[0] = 1.0f;
-        out[1] = out[2] = out[3] = out[4] = 0.0f;
+        out[0] = 1.0;
+        out[1] = out[2] = out[3] = out[4] = 0.0;
         return;
     }
 
-    out[0] = static_cast<float>(b0 / a0);
-    out[1] = static_cast<float>(b1 / a0);
-    out[2] = static_cast<float>(b2 / a0);
-    out[3] = static_cast<float>(a1 / a0);
-    out[4] = static_cast<float>(a2 / a0);
+    out[0] = b0 / a0;
+    out[1] = b1 / a0;
+    out[2] = b2 / a0;
+    out[3] = a1 / a0;
+    out[4] = a2 / a0;
 }
 
 // 频段是否恒等(H(z) ≡ 1):b0==1 且分子分母逐项相同。peak/shelf 在 0 dB
 // (A==1)时 RBJ 公式分子分母逐项相同,自然满足;LP/HP 永不恒等。
 // 据此跳过该段的 biquad 运算,实现逐位直通(bypass 恒等保证)。
-inline bool bandIsIdentity(const float c[kCoeffsPerBand]) {
-    return c[0] == 1.0f && c[1] == c[3] && c[2] == c[4];
+inline bool bandIsIdentity(const double c[kCoeffsPerBand]) {
+    return c[0] == 1.0 && c[1] == c[3] && c[2] == c[4];
 }
 
 // ---------------- ReplayGain ----------------
@@ -252,6 +252,7 @@ inline float rgLinearGain(float db) {
 // 拐点取 0.95 而非 1.0:C1 连续要求压缩在硬上限前留出过渡带;0.95~1.0 区间
 // 的合法满幅样本至多被压低约 0.10 dB,听感不可闻。
 inline float softLimit(float x) {
+    if (!std::isfinite(x)) return 0.0f;
     constexpr float kKnee = 0.95f;
     const float a = x < 0.0f ? -x : x;
     if (a <= kKnee) return x;
@@ -261,25 +262,32 @@ inline float softLimit(float x) {
 
 // ---------------- 每声道滤波状态与双二阶运算 ----------------
 
-// 双二阶状态:x1/x2 为输入历史,y1/y2 为输出历史(DF-I 直接型)。
+// 双二阶状态(Direct Form II Transposed,double 精度):
+// 相比 float DF-I,在 20Hz @ 192kHz 高 Q 段具备更优的数值稳定性与信噪比。
 struct BiquadState {
-    float x1 = 0.0f, x2 = 0.0f, y1 = 0.0f, y2 = 0.0f;
+    double s1 = 0.0, s2 = 0.0;
 };
 
-// DF-I 双二阶差分方程(RBJ Cookbook 推荐实现形式):
-//   y[n] = b0·x[n] + b1·x[n-1] + b2·x[n-2] - a1·y[n-1] - a2·y[n-2]
-inline float biquadTick(float x, const float *c, BiquadState &st) {
-    const float y = c[0] * x + c[1] * st.x1 + c[2] * st.x2 - c[3] * st.y1 - c[4] * st.y2;
-    st.x2 = st.x1;
-    st.x1 = x;
-    st.y2 = st.y1;
-    // denormal 冲洗:输出低于约 -300 dBFS 时把状态清零,防止浮点亚正常数
-    // 触发微码慢路径导致音频回调超时(渐弱 / 淡出素材的现实风险)。
-    if (y > kDenormalFloor || y < -kDenormalFloor) {
-        st.y1 = y;
-        return y;
+// DF-II Transposed 双二阶差分方程:
+//   y[n] = b0·x[n] + s1
+//   s1   = b1·x[n] - a1·y[n] + s2
+//   s2   = b2·x[n] - a2·y[n]
+// 附带 NaN/Inf 自愈清洗(异常状态自动清零防止污染整曲)与 denormal 冲洗。
+inline float biquadTick(float x, const double *c, BiquadState &st) {
+    const double xd = std::isfinite(x) ? static_cast<double>(x) : 0.0;
+    const double y = c[0] * xd + st.s1;
+    const double nextS1 = c[1] * xd - c[3] * y + st.s2;
+    const double nextS2 = c[2] * xd - c[4] * y;
+    if (!std::isfinite(y) || !std::isfinite(nextS1) || !std::isfinite(nextS2)) {
+        st.s1 = 0.0;
+        st.s2 = 0.0;
+        return 0.0f;
     }
-    st.y1 = 0.0f;
+    st.s1 = (nextS1 > kDenormalFloor || nextS1 < -kDenormalFloor) ? nextS1 : 0.0;
+    st.s2 = (nextS2 > kDenormalFloor || nextS2 < -kDenormalFloor) ? nextS2 : 0.0;
+    if (y > kDenormalFloor || y < -kDenormalFloor) {
+        return static_cast<float>(y);
+    }
     return 0.0f;
 }
 
@@ -357,15 +365,15 @@ DspParams buildParams(const DspConfig &cfg) {
 
     bool all = true;
     for (int b = 0; b < kPeqBandCount; ++b) {
-        float c[kCoeffsPerBand];
+        double c[kCoeffsPerBand];
         rbjBiquad(cfg.bands[b], cfg.sampleRate, c);
         bool finite = true;
         for (int k = 0; k < kCoeffsPerBand; ++k) {
             finite = finite && std::isfinite(c[k]);
         }
         if (!finite) { // 极端参数兜底:恒等,保证音频线程永不发散
-            c[0] = 1.0f;
-            c[1] = c[2] = c[3] = c[4] = 0.0f;
+            c[0] = 1.0;
+            c[1] = c[2] = c[3] = c[4] = 0.0;
         }
         for (int k = 0; k < kCoeffsPerBand; ++k) {
             p.coeffs[b][k] = c[k];

@@ -7,6 +7,27 @@
 
 ## [Unreleased]
 
+### Changed(0.26.0 代码审查 Wave 4+5 专项:无锁实时音频回调 / 高精度 DSP / 性能与多端清理 / i18n 与构建门禁)
+
+- **实时音频回调无锁化与底层性能升级（CPP-P1-01 / CPP-P2-01~03 / CPP-P2-06~08 / CPP-P1-07 / CPP-P3-01）**：
+  - `RingBuffer` 升级为 2 的幂次无锁 SPSC 环形缓冲（`read()` 全程 wait-free 零锁零 syscall，补 `#include <chrono>`）。
+  - `Engine` 渲染回调彻底去锁、去堆分配、去 `OH_LOG_Print`：`openTrack()` 一次性预分配全部回调暂存缓冲；gapless 交接账本与回调事件改固定容量无锁 SPSC 环（支持代次清空）；crossfade promote 改为零拷贝 `xfDrainingRing2_` 接力（消除回调内 4MB 搬运与阻塞写入），并引入 `inRenderCb_` Dekker 屏障保证 seek/abort 释放安全。
+  - `dsp.cpp` biquad 升级为 `double` 精度 DF-II Transposed 系数与状态，并在 `biquadTick()`/`softLimit()` 增加 NaN/Inf 自愈清洗。
+  - `dsd_decoder.cpp` 为 `<16MB` 非 mmap DSD 文件新增 64KB 声道块组对齐读缓存（消除每秒 ~17.6 万次 `fseek+fread`）；`mmap_file.cpp` 改 `MADV_SEQUENTIAL` + 仅预读前 512KB `MADV_WILLNEED` 防止大文件打开卡顿与内存暴涨；`flac_decoder.cpp` 补 `sampleRate == 0 || channels == 0 || channels > 8` 防御校验。
+  - `CMakeLists.txt` 对自有 C++ 源码开启 `-Wall -Wextra`、`third_party` 标 `SYSTEM` 头、Release 开启 `-O2`；移除零调用死代码 `JGetTrackInfo` / `getTrackInfo`。
+- **ArkTS 性能、内存泄漏、多设备适配与队列完整性（PERF-P2-01~02 / LEAK-P2-01 / UI-P2-01~07 / ABL-P2-02 / SVC-P1-04）**：
+  - `MiniPlayer`/`PlayerBar` 移除与 `posVer` 重复的 `setInterval` 定时器，`PlayerBar.refresh()` 补 `!this.dragging` 防滑条回跳并去 `.syncLoad(true)`；`EntryAbility` 广播 `appForeground`，`FullPlayer` `VizView` 退后台停表、暂停衰减至 `<0.005` 自动停表。
+  - `Duplicates` 启发式去重由主线程 $O(n^2)$ 改为 $O(n)$ 标题+艺人 / 字节数双哈希桶聚簇，列表全面切换 `LazyForEach` 虚拟化渲染。
+  - `Breakpoint`/`Theme`/`BarCollapse` 新增 `dispose()`/`unwatchAvoidAreas()`/`unbind()` 并在 `EntryAbility.onWindowStageDestroy()` 与 `Index.aboutToDisappear()` 注销监听；`PlaylistsTab`/`Equalizer`/`ScanService` 补全 `fs.closeSync` `try/finally`。
+  - 全面移除 6 文件 11 处已废弃 `display.getDefaultDisplaySync()`，统一迁移至窗口级 `UIContext.px2vp()`/`vp2px()`、`AppStorage.winHVp` 与 `display.getDisplayByIdSync(displayId)`。
+  - `Lang.ets` 改为单遍前向游标替换防参数含 `%s`/`%d` 二次注入；`About.ets` 校验 GitHub Release URL 白名单；`SongList.addChain` 补 `.catch()` 失败回滚；`backup_config.json` 置 `allowToBackupRestore: false`。
+  - `Db`/`QueueService`/`PlayerController` 持久化随机前原序 `originalList` 与真实播放位置 `activePosMs`，`jumpTo()` 补 `scheduleSave()`，随机模式自动推进支持 `boundary` 边界过滤（保留四态 `PlayMode` 随机循环）。
+- **国际化、混淆白名单与单元测试（I18N-P3-01 / CFG-P1-01 / TEST-P3-01）**：
+  - 补译 `en_US/element/string.json` 全部 12 条漏译中文文案（426 键 0 中文残留）。
+  - `obfuscation-rules.txt` 补全 14 个 `router_map.json` 全局 Builder 与 NAPI/PlayCard/Backup/SmartPl/API 属性 `-keep-*` 白名单。
+  - `entry/src/test/LocalUnit.test.ets` 替换为覆盖 `M3U`、`CueParser`、`LyricsParser`、`LyricsExtractor`（ID3v2.4 & MP4）与 `MetaParse`（WAV/codec probe）的 6 组核心解析单测。
+- 版本号 0.26.0 / versionCode 26000。
+
 ### Fixed(0.25.3 代码审查 Wave 2+3 专项:RDB 单连接与事务 / 备份完整 / 全量 P1 UI 与路由 / 卡片与解析器修复)
 
 - **数据库单连接、安全游标与事务保护（DATA-P1-01 / DATA-P1-02 / NEW-P1-02 / DATA-P1-03 / DATA-P1-04 / DATA-P2-01 / DATA-P2-02）**：

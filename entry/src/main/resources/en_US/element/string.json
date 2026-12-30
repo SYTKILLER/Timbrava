@@ -1262,51 +1262,51 @@
     },
     {
       "name": "mini_bar_empty",
-      "value": "空队列 · 去曲库挑首歌"
+      "value": "Queue is empty · Pick a track from Library"
     },
     {
       "name": "view_all",
-      "value": "查看全部"
+      "value": "View all"
     },
     {
       "name": "rg_config_title",
-      "value": "ReplayGain 配置"
+      "value": "ReplayGain Settings"
     },
     {
       "name": "rg_mode_row",
-      "value": "应用模式"
+      "value": "Apply mode"
     },
     {
       "name": "dup_tab_pending",
-      "value": "待分析曲目"
+      "value": "Pending"
     },
     {
       "name": "dup_tab_done",
-      "value": "已去重曲目"
+      "value": "Verified"
     },
     {
       "name": "dup_tab_groups",
-      "value": "重复分组"
+      "value": "Duplicates"
     },
     {
       "name": "dup_analyze_now",
-      "value": "立即分析"
+      "value": "Analyze now"
     },
     {
       "name": "dup_analyzing",
-      "value": "分析中…"
+      "value": "Analyzing…"
     },
     {
       "name": "dup_pending_sub",
-      "value": "尚未完成 SHA-256 计算,完成后自动参与内容去重"
+      "value": "SHA-256 hash pending; included in deduplication once finished"
     },
     {
       "name": "dup_done_sub",
-      "value": "内容身份已确认(哈希唯一)"
+      "value": "Content identity verified (unique hash)"
     },
     {
       "name": "dup_keep_hint",
-      "value": "每组默认保留最早入库的一首"
+      "value": "Keeps the earliest added track in each group by default"
     },
     {
       "name": "dup_tracks",

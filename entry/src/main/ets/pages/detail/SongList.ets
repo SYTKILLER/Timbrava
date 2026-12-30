@@ -126,9 +126,14 @@ export struct SongListDest {
     if (Number.isNaN(plId)) {
       return;
     }
-    // 串行追加:每次 addSongs 独立取 max(position),并发会写入同位互相顶掉
+    // 串行追加:每次 addSongs 独立取 max(position),并发会写入同位互相顶掉;失败回滚并保活链路
     this.memberIds = this.memberIds.concat([s.id]); // 即时反馈;libVer 广播随后 reload 对账
-    this.addChain = this.addChain.then((): Promise<void> => PlaylistRepo.get().addSongs(plId, [s.id]));
+    this.addChain = this.addChain
+      .then((): Promise<void> => PlaylistRepo.get().addSongs(plId, [s.id]))
+      .catch((e: Error): void => {
+        hilog.warn(DOMAIN, TAG, 'addSongToPlaylist fail %{public}s', e.message);
+        this.memberIds = this.memberIds.filter((id: number): boolean => id !== s.id);
+      });
   }
 
   private saveAsPlaylist(): void {

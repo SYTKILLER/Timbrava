@@ -155,21 +155,6 @@ static napi_value JGetDuration(napi_env env, napi_callback_info info)
     return result;
 }
 
-static napi_value JGetTrackInfo(napi_env env, napi_callback_info info)
-{
-    (void)info;
-    napi_value result = nullptr;
-    napi_create_object(env, &result);
-    napi_value v;
-    napi_get_boolean(env, timbrava::Engine::instance().hasTrack(), &v);
-    napi_set_named_property(env, result, "hasTrack", v);
-    napi_create_double(env, static_cast<double>(timbrava::Engine::instance().positionMs()), &v);
-    napi_set_named_property(env, result, "positionMs", v);
-    napi_create_double(env, static_cast<double>(timbrava::Engine::instance().durationMs()), &v);
-    napi_set_named_property(env, result, "durationMs", v);
-    return result;
-}
-
 static napi_value JPollEvents(napi_env env, napi_callback_info info)
 {
     (void)info;
@@ -866,7 +851,6 @@ static napi_value Init(napi_env env, napi_value exports)
         {"setVolume", nullptr, JSetVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPosition", nullptr, JGetPosition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDuration", nullptr, JGetDuration, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"getTrackInfo", nullptr, JGetTrackInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollEvents", nullptr, JPollEvents, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"shutdown", nullptr, JShutdown, nullptr, nullptr, nullptr, napi_default, nullptr},
 #ifdef TIMBRAVA_DEBUG_TOOLS

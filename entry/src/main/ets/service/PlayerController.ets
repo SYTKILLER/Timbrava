@@ -118,12 +118,17 @@ export class PlayerController {
     await LibraryStore.get().reload();
     await this.queue.restore();
     await this.queue.restoreLoopExt();
-    // 重启恢复上次播放曲(不自动播):迷你条/AVSession 立即可用(主流共识)
+    // 重启恢复上次播放曲与位置(不自动播):迷你条/AVSession 立即可用(主流共识)
     const restoredId = this.queue.currentSongId();
     if (restoredId >= 0) {
       const rs = LibraryStore.get().song(restoredId);
       if (rs !== null) {
         this.currentSong = rs;
+        this.durationMs = rs.cueEndMs > rs.cueStartMs ? rs.cueEndMs - rs.cueStartMs : rs.durationMs;
+        if (this.queue.restoredPosMs > 0 &&
+          (this.durationMs <= 0 || this.queue.restoredPosMs < this.durationMs - 1000)) {
+          this.positionMs = this.queue.restoredPosMs;
+        }
         this.bumpPlayer();
       }
     }
@@ -734,7 +739,8 @@ export class PlayerController {
       return;
     }
     if (this.engine === null) {
-      await this.playSong(this.currentSong, 0);
+      const resumePos = this.positionMs > 0 ? this.positionMs : 0;
+      await this.playSong(this.currentSong, resumePos);
       return;
     }
     if (this.isPlaying) {
@@ -1317,7 +1323,7 @@ export class PlayerController {
   }
 
   persistAll(): void {
-    this.queue.persistNow();
+    this.queue.persistNow(this.positionMs);
   }
 
   async shutdown(): Promise<void> {
@@ -1326,7 +1332,7 @@ export class PlayerController {
       this.ticker = -1;
     }
     LiveViewService.get().stop();
-    this.queue.persistNow();
+    this.queue.persistNow(this.positionMs);
     this.stopEngine();
     if (this.session !== null) {
       try {

@@ -75,13 +75,46 @@ export function latin1Decode(b: Uint8Array): string {
   return s;
 }
 
+function utf8ManualDecode(b: Uint8Array): string {
+  let out = '';
+  let i = 0;
+  while (i < b.length) {
+    const c0 = b[i++];
+    if (c0 < 0x80) {
+      out += String.fromCharCode(c0);
+    } else if ((c0 & 0xE0) === 0xC0 && i < b.length) {
+      const c1 = b[i++];
+      out += String.fromCharCode(((c0 & 0x1F) << 6) | (c1 & 0x3F));
+    } else if ((c0 & 0xF0) === 0xE0 && i + 1 < b.length) {
+      const c1 = b[i++];
+      const c2 = b[i++];
+      out += String.fromCharCode(((c0 & 0x0F) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F));
+    } else if ((c0 & 0xF8) === 0xF0 && i + 2 < b.length) {
+      const c1 = b[i++];
+      const c2 = b[i++];
+      const c3 = b[i++];
+      const cp = (((c0 & 0x07) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F)) - 0x10000;
+      out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+    } else {
+      out += '\uFFFD';
+    }
+  }
+  return out;
+}
+
 function tdDecode(b: Uint8Array, enc: string): string {
+  if (b.length === 0) {
+    return '';
+  }
   try {
     const td = util.TextDecoder.create(enc);
-    return td.decodeToString(b);
+    const res = td.decodeToString(b);
+    if (typeof res === 'string' && res.length > 0) {
+      return res;
+    }
   } catch (e) {
-    return latin1Decode(b);
   }
+  return enc === 'utf-8' ? utf8ManualDecode(b) : latin1Decode(b);
 }
 
 // FNV-1a 32bit(文件名去重用)

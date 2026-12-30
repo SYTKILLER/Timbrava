@@ -15,7 +15,6 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
-import { display } from '@kit.ArkUI';
 import { vibrator } from '@kit.SensorServiceKit';
 import { AppTheme, SafeAreaResult } from '../../common/Theme';
 import { Breakpoint } from '../../common/Breakpoint';
@@ -43,9 +42,11 @@ const SLEEP_FADE_MS = 30000; // 到点前线性渐弱时长(与 PlayerController
 const VIZ_BANDS = 48;        // native 对数频段数(与 viz.h kVizBandCount 一致)
 
 // 频谱可视化(0.18.0):Canvas 48 柱对数频段 + 峰值保持线。
-// 仅本组件存活期间轮询 native(30fps);暂停/无新帧平滑回落,系统引擎返回 null 同样回落清零。
+// 仅前台+活跃期间轮询 native(30fps);退后台即停表,暂停平滑回落至静默(<0.005)后自动停表。
 @Component
 struct VizView {
+  @StorageProp('playerVer') @Watch('syncTimer') playerVer: number = 0;
+  @StorageProp('appForeground') @Watch('syncTimer') appForeground: boolean = true;
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private timer: number = -1;
   private vals: Float32Array = new Float32Array(VIZ_BANDS);
@@ -62,19 +63,55 @@ struct VizView {
     } catch (e) {
       // 取色失败用兜底色
     }
+    this.syncTimer();
+  }
+
+  aboutToDisappear(): void {
+    this.stopTimer();
+  }
+
+  private startTimer(): void {
+    if (this.timer >= 0) {
+      return;
+    }
     this.timer = setInterval((): void => {
       this.poll();
     }, 33) as number;
   }
 
-  aboutToDisappear(): void {
+  private stopTimer(): void {
     if (this.timer >= 0) {
       clearInterval(this.timer);
       this.timer = -1;
     }
   }
 
+  private hasResidualEnergy(): boolean {
+    for (let i = 0; i < VIZ_BANDS; i++) {
+      if (this.vals[i] >= 0.005 || this.peaks[i] >= 0.005) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  syncTimer(): void {
+    if (!this.appForeground) {
+      this.stopTimer();
+      return;
+    }
+    if (PlayerController.get().isPlaying || this.hasResidualEnergy()) {
+      this.startTimer();
+    } else {
+      this.stopTimer();
+    }
+  }
+
   private poll(): void {
+    if (!this.appForeground) {
+      this.stopTimer();
+      return;
+    }
     const snap = PlayerController.get().vizPoll();
     if (snap !== null && snap.frameId !== this.lastFrameId) {
       this.lastFrameId = snap.frameId;
@@ -91,8 +128,22 @@ struct VizView {
         this.vals[i] = this.vals[i] * 0.86;
       }
     }
+    let maxEnergy = 0;
     for (let i = 0; i < VIZ_BANDS; i++) {
       this.peaks[i] = Math.max(this.vals[i], this.peaks[i] * 0.985);
+      if (this.vals[i] > maxEnergy) {
+        maxEnergy = this.vals[i];
+      }
+      if (this.peaks[i] > maxEnergy) {
+        maxEnergy = this.peaks[i];
+      }
+    }
+    if (!PlayerController.get().isPlaying && maxEnergy < 0.005) {
+      this.vals.fill(0);
+      this.peaks.fill(0);
+      this.draw();
+      this.stopTimer();
+      return;
     }
     this.draw();
   }
@@ -1112,14 +1163,18 @@ export struct FullPlayerDest {
     }
   }
 
+  private viewportHeightVp(): number {
+    const winH = AppStorage.get<number>('winHVp') ?? 0;
+    return winH > 0 ? winH : 800;
+  }
+
   // 悬停态封面区高度(0.22.0):折痕上缘以上空间 − 状态栏 − 顶栏;无折痕数据回落 45% 视口高
   private hoverCoverH(): number {
     const crease = Breakpoint.creaseTopVp();
     if (crease > 0) {
       return Math.max(160, crease - this.topSafe - 56);
     }
-    const density = display.getDefaultDisplaySync().densityPixels;
-    const vh = display.getDefaultDisplaySync().height / (density > 0 ? density : 3);
+    const vh = this.viewportHeightVp();
     return Math.max(160, vh * 0.45);
   }
 
@@ -1128,7 +1183,7 @@ export struct FullPlayerDest {
     if (this.showQueue || this.showMoreSheet || this.dismissing) {
       return;
     }
-    const vh = px2vp(display.getDefaultDisplaySync().height);
+    const vh = this.viewportHeightVp();
     const dy = e.offsetY;
     // 仅向下滑跟手;削顶 55%vh——节点拖出屏后手势失灵(KB §9.4),松手动画收尾
     this.dragY = Math.min(Math.max(dy, 0), vh * 0.55);
@@ -1138,7 +1193,7 @@ export struct FullPlayerDest {
     if (this.showQueue || this.showMoreSheet || this.dismissing) {
       return;
     }
-    const vh = px2vp(display.getDefaultDisplaySync().height);
+    const vh = this.viewportHeightVp();
     hilog.info(DOMAIN, TAG, 'dragFinish offsetY=%{public}d vel=%{public}d vh=%{public}d',
       Math.round(e.offsetY), Math.round(e.velocityY), Math.round(vh));
     if (e.offsetY > vh * 0.22 || e.velocityY > 900) {

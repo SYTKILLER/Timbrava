@@ -1,7 +1,7 @@
 // 重复清理(#9 + 0.12.0/0.15.0 改造):身份状态两个列表 + 重复分组。
 // - 待分析曲目:尚未完成 SHA-256 权威收敛的曲目(按路径聚合;后台收敛/「立即分析」驱动);
 // - 已去重曲目:内容身份已确认(hash 唯一)的曲目;
-// - 重复分组:优先内容指纹精确分组,启发式「疑似」兜底;每组默认保留最早入库的一首(0.15.0 #11)。
+// - 重复分组:优先内容指纹精确分组,O(n) 哈希桶启发式「疑似」兜底;每组默认保留最早入库的一首(0.15.0 #11)。
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LibraryStore } from '../../data/LibraryStore';
 import { Db } from '../../data/Db';
@@ -25,6 +25,72 @@ class PathRow {
   tracks: number = 1;
   size: number = 0;
   durationMs: number = 0;
+}
+
+class PathRowDataSource implements IDataSource {
+  private items: PathRow[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): PathRow {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  replace(rows: PathRow[]): void {
+    this.items = rows;
+    for (const l of this.listeners) {
+      l.onDataReloaded();
+    }
+  }
+}
+
+class DupGroupDataSource implements IDataSource {
+  private items: DupGroup[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.items.length;
+  }
+
+  getData(index: number): DupGroup {
+    return this.items[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const idx = this.listeners.indexOf(listener);
+    if (idx >= 0) {
+      this.listeners.splice(idx, 1);
+    }
+  }
+
+  replace(groups: DupGroup[]): void {
+    this.items = groups;
+    for (const l of this.listeners) {
+      l.onDataReloaded();
+    }
+  }
 }
 
 function groupByPath(songs: Song[]): PathRow[] {
@@ -58,9 +124,12 @@ export struct DuplicatesDest {
   @StorageProp('hashVer') @Watch('onHashProgress') hashVer: number = 0; // 收敛进度驱动计数/列表刷新
   @State dupTabIndex: number = 0;
   @State convergingMirror: boolean = false;
-  @State groups: DupGroup[] = [];
-  @State pendingRows: PathRow[] = [];
-  @State doneRows: PathRow[] = [];
+  @State groupCount: number = 0;
+  @State pendingCount: number = 0;
+  @State doneCount: number = 0;
+  private pendingDs: PathRowDataSource = new PathRowDataSource();
+  private doneDs: PathRowDataSource = new PathRowDataSource();
+  private groupsDs: DupGroupDataSource = new DupGroupDataSource();
   private pathStack: NavPathStack | null = null;
 
   aboutToAppear(): void {
@@ -81,20 +150,25 @@ export struct DuplicatesDest {
   // 身份两列表:直接查库(LibraryStore 缓存不随收敛更新;hashVer 逐路径 bump 驱动重查)
   private rebuildIdentity(): void {
     Db.get().querySongs("hash = ''", [], 'title COLLATE NOCASE', 100000, 0).then((rows: Song[]): void => {
-      this.pendingRows = groupByPath(rows);
-      hilog.info(DOMAIN, TAG, 'pending rows=%{public}d (raw %{public}d)', this.pendingRows.length, rows.length);
+      const grouped = groupByPath(rows);
+      this.pendingCount = grouped.length;
+      this.pendingDs.replace(grouped);
+      hilog.info(DOMAIN, TAG, 'pending rows=%{public}d (raw %{public}d)', grouped.length, rows.length);
     });
     Db.get().querySongs("hash != ''", [], 'title COLLATE NOCASE', 100000, 0).then((rows: Song[]): void => {
-      this.doneRows = groupByPath(rows);
-      hilog.info(DOMAIN, TAG, 'done rows=%{public}d (raw %{public}d)', this.doneRows.length, rows.length);
+      const grouped = groupByPath(rows);
+      this.doneCount = grouped.length;
+      this.doneDs.replace(grouped);
+      hilog.info(DOMAIN, TAG, 'done rows=%{public}d (raw %{public}d)', grouped.length, rows.length);
     });
   }
 
+  // O(n) 桶聚合:优先 fp 精确分组,其余按 (normTitle, normArtist) 与 fileSize 双桶聚簇,消除万曲 O(n²) 主线程卡顿
   private rebuildGroups(): void {
     const songs = LibraryStore.get().songs;
     const groups: DupGroup[] = [];
     const used: Set<number> = new Set<number>();
-    // 第一优先:fp 快速指纹精确分组(键 = (fp, cueStartMs),CUE 分轨按轨对轨比较,防整组混轨;fp 秒级收敛全库覆盖)
+    // 第一优先:fp 快速指纹精确分组(键 = (fp, cueStartMs),CUE 分轨按轨对轨比较,防整组混轨)
     const byFp: Map<string, Song[]> = new Map();
     for (const s of songs) {
       if (s.fp.length === 0) {
@@ -117,37 +191,74 @@ export struct DuplicatesDest {
         used.add(s.id);
       }
     });
-    // 兜底:启发式分组(fp 未回填的存量行)
-    for (let i = 0; i < songs.length; i++) {
-      if (used.has(songs[i].id)) {
+
+    // 兜底:O(n) 双哈希桶启发式分组(按标准化标题+艺人桶、以及精确文件字节数桶分别收敛)
+    const byMeta: Map<string, Song[]> = new Map();
+    const bySize: Map<number, Song[]> = new Map();
+    for (const s of songs) {
+      if (used.has(s.id)) {
         continue;
       }
-      const a = songs[i];
-      const group = new DupGroup();
-      group.songs.push(a);
-      used.add(a.id);
-      for (let j = i + 1; j < songs.length; j++) {
-        if (used.has(songs[j].id)) {
-          continue;
-        }
-        const b = songs[j];
-        if (b.path === a.path) {
-          continue; // CUE 分轨同文件不算重复
-        }
-        const sameMeta = normKey(a.displayTitle()) === normKey(b.displayTitle()) &&
-          normKey(a.displayArtist()) === normKey(b.displayArtist()) &&
-          Math.abs(a.durationMs - b.durationMs) <= 2000;
-        const sameFile = a.fileSize === b.fileSize && a.fileSize > 0 && Math.abs(a.durationMs - b.durationMs) <= 2000;
-        if (sameMeta || sameFile) {
-          group.songs.push(b);
-          used.add(b.id);
-        }
+      const mk = `${normKey(s.displayTitle())}\u0001${normKey(s.displayArtist())}`;
+      const ma = byMeta.get(mk);
+      if (ma === undefined) {
+        byMeta.set(mk, [s]);
+      } else {
+        ma.push(s);
       }
-      if (group.songs.length > 1) {
-        groups.push(this.makeGroup(group.songs, false));
+      if (s.fileSize > 0) {
+        const sa = bySize.get(s.fileSize);
+        if (sa === undefined) {
+          bySize.set(s.fileSize, [s]);
+        } else {
+          sa.push(s);
+        }
       }
     }
-    this.groups = groups;
+
+    const collectBucket = (bucket: Song[]): void => {
+      if (bucket.length <= 1) {
+        return;
+      }
+      // 桶内按时长排序,仅比较 ±2000ms 邻近项(同桶通常 2~5 首,O(k log k))
+      const sorted = bucket.filter((s: Song): boolean => !used.has(s.id))
+        .sort((a: Song, b: Song): number => a.durationMs - b.durationMs);
+      for (let i = 0; i < sorted.length; i++) {
+        const a = sorted[i];
+        if (used.has(a.id)) {
+          continue;
+        }
+        const cluster: Song[] = [a];
+        const paths: Set<string> = new Set<string>([a.path]);
+        for (let j = i + 1; j < sorted.length; j++) {
+          const b = sorted[j];
+          if (b.durationMs - a.durationMs > 2000) {
+            break;
+          }
+          if (used.has(b.id) || paths.has(b.path)) {
+            continue; // CUE 分轨同文件不算重复
+          }
+          cluster.push(b);
+          paths.add(b.path);
+        }
+        if (cluster.length > 1) {
+          groups.push(this.makeGroup(cluster, false));
+          for (const item of cluster) {
+            used.add(item.id);
+          }
+        }
+      }
+    };
+
+    byMeta.forEach((arr: Song[]): void => {
+      collectBucket(arr);
+    });
+    bySize.forEach((arr: Song[]): void => {
+      collectBucket(arr);
+    });
+
+    this.groupCount = groups.length;
+    this.groupsDs.replace(groups);
     hilog.info(DOMAIN, TAG, 'dup groups=%{public}d', groups.length);
   }
 
@@ -181,7 +292,7 @@ export struct DuplicatesDest {
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
           .layoutWeight(1)
-        if (kind === 'pending' && this.pendingRows.length > 0) {
+        if (kind === 'pending' && this.pendingCount > 0) {
           Button(this.convergingMirror ? $r('app.string.dup_analyzing') : $r('app.string.dup_analyze_now'))
             .fontSize(11)
             .height(36)
@@ -197,7 +308,7 @@ export struct DuplicatesDest {
       .width('100%')
       .padding({ left: 16, right: 16, top: 8 })
 
-      if (this.rowsOf(kind).length === 0) {
+      if (this.countOf(kind) === 0) {
         Column({ space: 8 }) {
           SymbolGlyph($r('sys.symbol.checkmark'))
             .fontSize(36)
@@ -211,7 +322,7 @@ export struct DuplicatesDest {
         .justifyContent(FlexAlign.Center)
       } else {
         List({ space: 2 }) {
-          ForEach(this.rowsOf(kind), (r: PathRow) => {
+          LazyForEach(kind === 'pending' ? this.pendingDs : this.doneDs, (r: PathRow) => {
             ListItem() {
               Row({ space: 10 }) {
                 Column({ space: 2 }) {
@@ -243,8 +354,9 @@ export struct DuplicatesDest {
               .width('100%')
               .padding({ left: 16, right: 16, top: 8, bottom: 8 })
             }
-          }, (r: PathRow): string => `idt_${r.path}`)
+          }, (r: PathRow): string => `idt_${r.path}_${r.tracks}`)
         }
+        .cachedCount(8)
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
@@ -255,23 +367,19 @@ export struct DuplicatesDest {
     .height('100%')
   }
 
-  private rowsOf(kind: string): PathRow[] {
-    return kind === 'pending' ? this.pendingRows : this.doneRows;
-  }
-
   private countOf(kind: string): number {
     if (kind === 'pending') {
-      return this.pendingRows.length;
+      return this.pendingCount;
     }
     if (kind === 'done') {
-      return this.doneRows.length;
+      return this.doneCount;
     }
-    return this.groups.length;
+    return this.groupCount;
   }
 
   @Builder
   GroupsTab() {
-    if (this.groups.length === 0) {
+    if (this.groupCount === 0) {
       Column({ space: 8 }) {
         SymbolGlyph($r('sys.symbol.checkmark'))
           .fontSize(40)
@@ -295,7 +403,7 @@ export struct DuplicatesDest {
             .width('100%')
             .padding({ left: 4, top: 4 })
         }
-        ForEach(this.groups, (g: DupGroup, gi: number) => {
+        LazyForEach(this.groupsDs, (g: DupGroup, gi: number) => {
           ListItem() {
             Column({ space: 4 }) {
               Row({ space: 8 }) {
@@ -347,6 +455,7 @@ export struct DuplicatesDest {
           }
         }, (g: DupGroup): string => `dupg_${g.exact}_${g.label}_${g.songs.length}_${this.libVer}`)
       }
+      .cachedCount(6)
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)

@@ -76,6 +76,7 @@ const SQL_CREATE: string[] = [
 
 export class QueueSnapshot {
   songIds: number[] = [];
+  originalIds: number[] = [];
   activeIndex: number = 0;
   posMs: number = 0;
   repeat: RepeatMode = RepeatMode.OFF;
@@ -861,9 +862,35 @@ export class Db {
 
   // ============ 队列持久化(双写:内存为权威,事务保护) ============
 
+  private parseShuffleOrder(raw: string): number[] {
+    if (raw.length === 0 || raw === '1') {
+      return [];
+    }
+    try {
+      const parsed: Object = JSON.parse(raw) as Object;
+      if (Array.isArray(parsed)) {
+        const arr: Object[] = parsed as Object[];
+        const out: number[] = [];
+        for (let i = 0; i < arr.length; i++) {
+          const n = Number(arr[i]);
+          if (Number.isFinite(n) && n >= 0) {
+            out.push(Math.round(n));
+          }
+        }
+        return out;
+      }
+    } catch (e) {
+    }
+    return [];
+  }
+
   async saveQueueCore(st: relationalStore.RdbStore, queueId: string, title: string, songIds: number[],
-    activeIndex: number, activePosMs: number, repeat: RepeatMode, shuffled: boolean): Promise<void> {
+    activeIndex: number, activePosMs: number, repeat: RepeatMode, shuffled: boolean,
+    originalIds: number[] = []): Promise<void> {
     const now = Date.now();
+    const shuffleText = shuffled
+      ? (originalIds.length > 0 ? JSON.stringify(originalIds) : '1')
+      : '';
     const qBucket: relationalStore.ValuesBucket = {
       'id': queueId,
       'title': title,
@@ -872,7 +899,7 @@ export class Db {
       'active_index': activeIndex,
       'active_pos_ms': activePosMs,
       'repeat_mode': repeat,
-      'shuffle_order': shuffled ? '1' : ''
+      'shuffle_order': shuffleText
     };
     await st.insert('queues', qBucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
     const delPred = new relationalStore.RdbPredicates('queue_items');
@@ -887,10 +914,10 @@ export class Db {
   }
 
   async saveQueue(queueId: string, title: string, songIds: number[], activeIndex: number, activePosMs: number,
-    repeat: RepeatMode, shuffled: boolean): Promise<void> {
+    repeat: RepeatMode, shuffled: boolean, originalIds: number[] = []): Promise<void> {
     try {
       await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
-        await this.saveQueueCore(st, queueId, title, songIds, activeIndex, activePosMs, repeat, shuffled);
+        await this.saveQueueCore(st, queueId, title, songIds, activeIndex, activePosMs, repeat, shuffled, originalIds);
       });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'saveQueue fail %{public}s', (e as Error).message);
@@ -913,7 +940,9 @@ export class Db {
           s.activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
           s.posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
           s.repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
-          s.shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
+          const rawShuffle = rs.getString(rs.getColumnIndex('shuffle_order'));
+          s.shuffled = rawShuffle.length > 0;
+          s.originalIds = this.parseShuffleOrder(rawShuffle);
           return s;
         });
       if (snap === null) {
@@ -987,7 +1016,9 @@ export class Db {
           s.activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
           s.posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
           s.repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
-          s.shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
+          const rawShuffle = rs.getString(rs.getColumnIndex('shuffle_order'));
+          s.shuffled = rawShuffle.length > 0;
+          s.originalIds = this.parseShuffleOrder(rawShuffle);
           return s;
         });
       if (snap === null) {

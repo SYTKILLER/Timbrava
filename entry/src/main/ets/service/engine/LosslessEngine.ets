@@ -31,7 +31,6 @@ interface NativeModule {
   setVolume(v: number): void;
   getPosition(): number;
   getDuration(): number;
-  getTrackInfo(): NativeTrackInfo;
   pollEvents(): Array<string>;
   shutdown(): void;
   setPeqEnabled(on: boolean): void;

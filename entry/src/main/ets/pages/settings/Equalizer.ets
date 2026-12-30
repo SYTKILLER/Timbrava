@@ -136,12 +136,37 @@ export struct EqualizerDest {
     AppStorage.setOrCreate('eqFullscreen', false);
   }
 
-  // 获取设备方向:物理屏朝向(display.Orientation)→ 判定横/竖(切换钮图标态)
+  // 获取设备方向:优先当前窗口所属 displayId(规避废弃 getDefaultDisplaySync),回退窗口宽高比
   private resolveOrientation(): void {
     try {
-      const o = display.getDefaultDisplaySync().orientation;
-      this.isLandscape = o === display.Orientation.LANDSCAPE || o === display.Orientation.LANDSCAPE_INVERTED;
-      hilog.info(DOMAIN, TAG, 'orientation read -> %{public}s', this.isLandscape ? 'landscape' : 'portrait');
+      if (this.winRef !== null) {
+        const displayId = this.winRef.getWindowProperties().displayId;
+        const o = display.getDisplayByIdSync(displayId).orientation;
+        this.isLandscape = o === display.Orientation.LANDSCAPE || o === display.Orientation.LANDSCAPE_INVERTED;
+        hilog.info(DOMAIN, TAG, 'orientation read(win) -> %{public}s', this.isLandscape ? 'landscape' : 'portrait');
+        return;
+      }
+      const w = AppStorage.get<number>('winWVp') ?? 0;
+      const h = AppStorage.get<number>('winHVp') ?? 0;
+      if (w > 0 && h > 0) {
+        this.isLandscape = w > h;
+      }
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      window.getLastWindow(ctx).then((win: window.Window): void => {
+        if (this.disposed) {
+          return;
+        }
+        if (this.winRef === null) {
+          this.winRef = win;
+        }
+        try {
+          const displayId = win.getWindowProperties().displayId;
+          const o = display.getDisplayByIdSync(displayId).orientation;
+          this.isLandscape = o === display.Orientation.LANDSCAPE || o === display.Orientation.LANDSCAPE_INVERTED;
+        } catch (e2) {
+        }
+      }).catch((): void => {
+      });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'resolveOrientation fail %{public}s', (e as Error).message);
     }
@@ -390,8 +415,11 @@ export struct EqualizerDest {
       }
       const path = `${dir}/eq_curve.txt`;
       const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, text);
-      fs.closeSync(f);
+      try {
+        fs.writeSync(f.fd, text);
+      } finally {
+        fs.closeSync(f);
+      }
       hilog.info(DOMAIN, TAG, 'eq curve exported -> %{public}s copied=%{public}d', path, copied ? 1 : 0);
       this.getUIContext().getPromptAction().showToast({
         message: copied ? L($r('app.string.eq_exported'), path) : L($r('app.string.eq_exported_nocopy'), path)

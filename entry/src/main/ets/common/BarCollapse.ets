@@ -18,6 +18,10 @@ export class BarCollapse {
     BarCollapse.applier = applier;
   }
 
+  static unbind(): void {
+    BarCollapse.applier = null;
+  }
+
   static isCollapsed(): boolean {
     return BarCollapse.collapsed;
   }

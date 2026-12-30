@@ -329,6 +329,9 @@ void DsdDecoder::close()
     framePos_ = 0;
     dataStart_ = 0;
     dataSize_ = 0;
+    cacheStart_ = 0;
+    cacheLen_ = 0;
+    cacheBuf_.clear();
 }
 
 bool DsdDecoder::readBytesAt(int64_t off, uint8_t *dst, size_t n)
@@ -347,10 +350,49 @@ bool DsdDecoder::readBytesAt(int64_t off, uint8_t *dst, size_t n)
         std::memcpy(dst, mmap_.data() + off, n);
         return true;
     }
-    if (file_ == nullptr || fseek(file_, off, SEEK_SET) != 0) {
+    if (file_ == nullptr) {
         return false;
     }
-    return fread(dst, 1, n, file_) == n;
+    // 非 mmap 路径命中 64KB 顺序/块组缓存:免 fseek+fread 系统调用
+    if (cacheLen_ > 0 && off >= cacheStart_ &&
+        static_cast<uint64_t>(off - cacheStart_) + n <= cacheLen_) {
+        std::memcpy(dst, cacheBuf_.data() + static_cast<size_t>(off - cacheStart_), n);
+        return true;
+    }
+    constexpr size_t kCacheSize = 64u * 1024u;
+    if (n > kCacheSize) {
+        if (fseek(file_, off, SEEK_SET) != 0) {
+            return false;
+        }
+        return fread(dst, 1, n, file_) == n;
+    }
+    // DSF 块交织:按完整声道块组对齐起点,让同一 64KB 窗口覆盖全部声道块
+    int64_t fillStart = off;
+    if (kind_ == DsdContainer::DSF && blockSize_ > 0 && chNum_ > 0) {
+        const int64_t groupBytes = blockSize_ * chNum_;
+        if (groupBytes > 0 && static_cast<size_t>(groupBytes) <= kCacheSize) {
+            const int64_t aligned = dataStart_ + ((off - dataStart_) / groupBytes) * groupBytes;
+            if (aligned <= off && static_cast<uint64_t>(off - aligned) + n <= kCacheSize) {
+                fillStart = aligned;
+            }
+        }
+    }
+    const size_t fillLen = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(kCacheSize),
+                                                                 dataEnd - fillStart));
+    if (cacheBuf_.size() < kCacheSize) {
+        cacheBuf_.resize(kCacheSize);
+    }
+    if (fseek(file_, fillStart, SEEK_SET) != 0) {
+        return false;
+    }
+    const size_t got = fread(cacheBuf_.data(), 1, fillLen, file_);
+    cacheStart_ = fillStart;
+    cacheLen_ = got;
+    if (off < cacheStart_ || static_cast<uint64_t>(off - cacheStart_) + n > cacheLen_) {
+        return false;
+    }
+    std::memcpy(dst, cacheBuf_.data() + static_cast<size_t>(off - cacheStart_), n);
+    return true;
 }
 
 uint64_t DsdDecoder::countOnesAt(int ch, int64_t bytePos, size_t len)

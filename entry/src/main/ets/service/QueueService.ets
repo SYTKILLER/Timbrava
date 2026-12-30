@@ -41,6 +41,8 @@ export class QueueService {
   // 循环扩展(#16):推进边界(下一曲跨出边界即停止)+ 播完当前停止
   boundary: string = 'none';        // none | album | artist | folder
   stopAfterCurrent: boolean = false;
+  restoredPosMs: number = 0;        // 上次持久化时的曲目位置(供冷启恢复)
+  private lastSavedPosMs: number = 0;
 
   // 智能随机防重复(0.21.0):近 3 天已播曲目降权集合(60s TTL 异步刷新,nextIndex 同步读缓存)
   private recentIds: Set<number> = new Set<number>();
@@ -119,7 +121,8 @@ export class QueueService {
       return false;
     }
     const id = `q_${Date.now()}`;
-    await db.saveQueue(id, title, this.list, this.currentOrderIndex, 0, this.repeat, this.shuffled);
+    await db.saveQueue(id, title, this.list, this.currentOrderIndex, this.lastSavedPosMs,
+      this.repeat, this.shuffled, this.originalList);
     this.bump();
     return true;
   }
@@ -133,11 +136,13 @@ export class QueueService {
       return [];
     }
     this.list = snap.songIds;
-    this.originalList = snap.songIds.slice();
+    this.originalList = snap.originalIds.length > 0 ? snap.originalIds.slice() : snap.songIds.slice();
     this.currentOrderIndex = Math.min(Math.max(0, snap.activeIndex), Math.max(0, this.list.length - 1));
     this.repeat = snap.repeat;
     this.shuffled = snap.shuffled;
     this.queueTitle = snap.title;
+    this.restoredPosMs = Math.max(0, snap.posMs);
+    this.lastSavedPosMs = this.restoredPosMs;
     this.bump();
     hilog.info(DOMAIN, TAG, 'switched to queue %{public}s n=%{public}d', queueId, this.list.length);
     return this.list;
@@ -332,16 +337,31 @@ export class QueueService {
     if (auto && this.stopAfterCurrent) {
       return -1; // 播完当前停止
     }
-    // 随机模式(华为音乐/QQ音乐共识):next 随机跳且可循环;自然播完也随机续播
+    // 随机模式(华为音乐/QQ音乐共识四态):next 随机跳且可循环;自然播完也随机续播。
+    // 若用户设置了推进边界(album/artist/folder),自动推进只在同边界候选内随机,无候选则停止。
     if (this.shuffled && this.list.length > 1) {
-      // 智能随机(0.21.0):优先在"未近播"曲目中随机(排除当前曲);候选空则回落全随机
+      const curSong = this.songAt(this.currentOrderIndex);
+      const pool: number[] = [];
+      for (let i = 0; i < this.list.length; i++) {
+        if (i === this.currentOrderIndex) {
+          continue;
+        }
+        if (auto && this.boundary !== 'none' && !this.sameBoundary(curSong, this.songAt(i))) {
+          continue;
+        }
+        pool.push(i);
+      }
+      if (pool.length === 0) {
+        return -1;
+      }
+      // 智能随机(0.21.0):优先在"未近播"曲目中随机(排除当前曲);候选空则回落池内全随机
       if (SettingsService.get().smartShuffle) {
         this.refreshRecentAsync();
         if (this.recentIds.size > 0 && this.recentIds.size < this.list.length) {
           const cands: number[] = [];
-          for (let i = 0; i < this.list.length; i++) {
-            if (i !== this.currentOrderIndex && !this.recentIds.has(this.list[i])) {
-              cands.push(i);
+          for (const idx of pool) {
+            if (!this.recentIds.has(this.list[idx])) {
+              cands.push(idx);
             }
           }
           if (cands.length > 0) {
@@ -349,11 +369,7 @@ export class QueueService {
           }
         }
       }
-      let r = this.currentOrderIndex;
-      while (r === this.currentOrderIndex) {
-        r = Math.floor(Math.random() * this.list.length);
-      }
-      return r;
+      return pool[Math.floor(Math.random() * pool.length)];
     }
     let next = -1;
     if (this.currentOrderIndex + 1 < this.list.length) {
@@ -512,6 +528,8 @@ export class QueueService {
   jumpTo(orderIndex: number): number {
     if (orderIndex >= 0 && orderIndex < this.list.length) {
       this.currentOrderIndex = orderIndex;
+      this.lastSavedPosMs = 0;
+      this.scheduleSave();
       this.bump();
       return this.list[orderIndex];
     }
@@ -530,13 +548,17 @@ export class QueueService {
     }, 800) as number;
   }
 
-  persistNow(): void {
+  persistNow(activePosMs?: number): void {
     if (!Db.get().ready()) {
       return;
     }
+    if (activePosMs !== undefined && Number.isFinite(activePosMs) && activePosMs >= 0) {
+      this.lastSavedPosMs = Math.round(activePosMs);
+    }
     Db.get().saveQueue(QUEUE_ID, this.queueTitle, this.list, this.currentOrderIndex,
-      0, this.repeat, this.shuffled).then((): void => {
-      hilog.debug(DOMAIN, TAG, 'queue persisted n=%{public}d idx=%{public}d', this.list.length, this.currentOrderIndex);
+      this.lastSavedPosMs, this.repeat, this.shuffled, this.originalList).then((): void => {
+      hilog.debug(DOMAIN, TAG, 'queue persisted n=%{public}d idx=%{public}d pos=%{public}d',
+        this.list.length, this.currentOrderIndex, this.lastSavedPosMs);
     });
   }
 
@@ -546,13 +568,16 @@ export class QueueService {
       return false;
     }
     this.list = saved.songIds;
-    this.originalList = saved.songIds.slice();
+    this.originalList = saved.originalIds.length > 0 ? saved.originalIds.slice() : saved.songIds.slice();
     this.currentOrderIndex = Math.min(Math.max(0, saved.activeIndex), this.list.length - 1);
     this.repeat = saved.repeat;
     this.shuffled = saved.shuffled;
     this.queueTitle = saved.title;
+    this.restoredPosMs = Math.max(0, saved.posMs);
+    this.lastSavedPosMs = this.restoredPosMs;
     this.bump();
-    hilog.info(DOMAIN, TAG, 'queue restored n=%{public}d idx=%{public}d', this.list.length, this.currentOrderIndex);
+    hilog.info(DOMAIN, TAG, 'queue restored n=%{public}d idx=%{public}d pos=%{public}d',
+      this.list.length, this.currentOrderIndex, this.restoredPosMs);
     return true;
   }
 }

@@ -380,8 +380,11 @@ export class ScanService {
       try {
         const buf = await this.context.resourceManager.getRawFileContent(raw);
         const f = fs.openSync(dest, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-        fs.writeSync(f.fd, buf.buffer as ArrayBuffer, { length: buf.byteLength });
-        fs.closeSync(f);
+        try {
+          fs.writeSync(f.fd, buf.buffer as ArrayBuffer, { length: buf.byteLength });
+        } finally {
+          fs.closeSync(f);
+        }
         hilog.info(DOMAIN, TAG, 'seed rawfile %{public}s bytes=%{public}d', name, buf.byteLength);
       } catch (e) {
         hilog.warn(DOMAIN, TAG, 'seed rawfile %{public}s fail %{public}s', name, (e as Error).message);
