@@ -138,12 +138,13 @@ export class Db {
       securityLevel: relationalStore.SecurityLevel.S1
     };
     try {
-      // 24-4:同步建库,消除首页首帧与 RDB 初始化的异步竞态(CUE UNIQUE 迁移类场景前置保障)
+      // 24-4:同步建库,消除首页首帧与 RDB 初始化的异步竞态
       this.store = relationalStore.getRdbStoreSync(context, cfg);
-      await this.migrateSongsUnique();
+      // 先建全量基础表(含 app_settings),再执行各版本幂等迁移
       for (const sql of SQL_CREATE) {
         await this.store.executeSql(sql);
       }
+      await this.migrateSongsUnique();
       await this.migrateSongsHash();
       await this.migrateSongsFp();
       await this.migrateDateAddedBackfill();
@@ -175,7 +176,7 @@ export class Db {
   }
 
   // 迁移:songs 唯一键 path -> (path, cue_start_ms)(CUE 分轨同 path 多行的前提;
-  // 旧库重建表保数据,幂等由 app_settings 标记保证)
+  // 旧库在事务内按公共显式列名重建表保数据并重建索引,幂等由 app_settings 标记保证)
   private async migrateSongsUnique(): Promise<void> {
     const st = this.store;
     if (st === null) {
@@ -185,36 +186,68 @@ export class Db {
     if (mark === '1') {
       return;
     }
+    let inTx = false;
     try {
+      let ddl = '';
       const rs = await st.querySql(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'");
-      let ddl = '';
-      if (rs.goToFirstRow()) {
-        ddl = rs.getString(0);
+      try {
+        if (rs.goToFirstRow()) {
+          ddl = rs.getString(0);
+        }
+      } finally {
+        rs.close();
       }
-      rs.close();
-      if (ddl.indexOf('UNIQUE(path, cue_start_ms)') < 0) {
+      if (ddl.length > 0 && ddl.indexOf('UNIQUE(path, cue_start_ms)') < 0) {
+        const canonicalCols: string[] = [
+          'id', 'path', 'fp', 'hash', 'pcm_md5', 'file_size', 'mtime',
+          'title', 'artist', 'album', 'album_artist', 'genre', 'year',
+          'track_no', 'disc_no', 'duration_ms', 'sample_rate', 'bit_depth',
+          'channels', 'bitrate_kbps', 'codec', 'cue_start_ms', 'cue_end_ms',
+          'art_path', 'rg_track_gain', 'rg_track_peak', 'rg_album_gain',
+          'rg_album_peak', 'date_added', 'last_played'
+        ];
+        const existingCols = new Set<string>();
+        const prs = await st.querySql('PRAGMA table_info(songs)');
+        try {
+          while (prs.goToNextRow()) {
+            const nameIdx = prs.getColumnIndex('name');
+            if (nameIdx >= 0) {
+              existingCols.add(prs.getString(nameIdx));
+            }
+          }
+        } finally {
+          prs.close();
+        }
+        const commonCols: string[] = canonicalCols.filter((c: string): boolean => existingCols.has(c));
+        const colList = commonCols.join(', ');
+        st.beginTransaction();
+        inTx = true;
         await st.executeSql('ALTER TABLE songs RENAME TO songs_old');
-        await st.executeSql(`CREATE TABLE songs(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          path TEXT NOT NULL, file_size INTEGER DEFAULT 0, mtime INTEGER DEFAULT 0,
-          title TEXT NOT NULL DEFAULT '', artist TEXT DEFAULT '', album TEXT DEFAULT '', album_artist TEXT DEFAULT '',
-          genre TEXT DEFAULT '', year INTEGER DEFAULT 0, track_no INTEGER DEFAULT 0, disc_no INTEGER DEFAULT 0,
-          duration_ms INTEGER DEFAULT 0,
-          sample_rate INTEGER DEFAULT 0, bit_depth INTEGER DEFAULT 0, channels INTEGER DEFAULT 0,
-          bitrate_kbps INTEGER DEFAULT 0, codec TEXT DEFAULT '',
-          cue_start_ms INTEGER DEFAULT 0, cue_end_ms INTEGER DEFAULT -1,
-          art_path TEXT DEFAULT '',
-          rg_track_gain REAL DEFAULT 0, rg_track_peak REAL DEFAULT 0,
-          rg_album_gain REAL DEFAULT 0, rg_album_peak REAL DEFAULT 0,
-          date_added INTEGER DEFAULT 0, last_played INTEGER DEFAULT 0,
-          UNIQUE(path, cue_start_ms))`);
-        await st.executeSql('INSERT INTO songs SELECT * FROM songs_old');
+        await st.executeSql(SQL_CREATE[0].replace('CREATE TABLE IF NOT EXISTS songs', 'CREATE TABLE songs'));
+        if (colList.length > 0) {
+          await st.executeSql(`INSERT INTO songs(${colList}) SELECT ${colList} FROM songs_old`);
+        }
         await st.executeSql('DROP TABLE songs_old');
-        hilog.info(DOMAIN, TAG, 'songs unique migrated to (path,cue_start_ms)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_album ON songs(album_artist, album, disc_no, track_no)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_artist ON songs(artist)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_path ON songs(path)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_hash ON songs(hash)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_fp ON songs(fp)');
+        await st.executeSql('CREATE INDEX IF NOT EXISTS idx_songs_pcm_md5 ON songs(pcm_md5)');
+        st.commit();
+        inTx = false;
+        hilog.info(DOMAIN, TAG, 'songs unique migrated to (path,cue_start_ms) cols=%{public}d', commonCols.length);
       }
       await this.setSetting('dbSongsUnique2', '1');
     } catch (e) {
+      if (inTx) {
+        try {
+          st.rollBack();
+        } catch (re) {
+          hilog.warn(DOMAIN, TAG, 'migrateSongsUnique rollback fail %{public}s', (re as Error).message);
+        }
+      }
       hilog.warn(DOMAIN, TAG, 'migrateSongsUnique fail %{public}s', (e as Error).message);
     }
   }

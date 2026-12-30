@@ -12,12 +12,17 @@ import { QueueService, } from '../service/QueueService';
 import { RepeatMode } from '../data/Model';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import BuildProfile from 'BuildProfile';
 
 const DBG_DOMAIN = 0x0001;
 const DBG_TAG = '[Timbrava][DebugCmd]';
+const MAX_DEBUG_CLONE_COUNT = 200;
 
-// 调试直通命令(want.parameters,验证通道;正式流程不触发)
+// 调试直通命令(want.parameters,仅 Debug 构建生效;正式包彻底关闭)
 async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<string, Object>): Promise<void> {
+  if (!BuildProfile.DEBUG) {
+    return;
+  }
   const player = PlayerController.get();
   const get = (k: string): string => {
     const v = params[k];
@@ -66,13 +71,14 @@ async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<str
     }
     const playIdx = get('debugPlay');
     if (playIdx.length > 0) {
+      const idx = parseInt(playIdx, 10);
       const lib = LibraryStore.get();
-      if (lib.songs.length > 0) {
+      if (Number.isFinite(idx) && lib.songs.length > 0) {
         const q = QueueService.get();
-        q.setQueueNow(lib.songs, parseInt(playIdx, 10), '调试全库');
+        q.setQueueNow(lib.songs, Math.max(0, Math.min(lib.songs.length - 1, idx)), '调试全库');
         await player.playQueueIndex(q.locateCurrent());
       } else {
-        hilog.warn(DBG_DOMAIN, DBG_TAG, 'debugPlay but library empty');
+        hilog.warn(DBG_DOMAIN, DBG_TAG, 'debugPlay ignored: empty library or invalid index');
       }
     }
     if (get('debugPause') === '1') {
@@ -89,11 +95,17 @@ async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<str
     }
     const seekMs = get('debugSeek');
     if (seekMs.length > 0) {
-      player.seekTo(parseInt(seekMs, 10));
+      const ms = parseInt(seekMs, 10);
+      if (Number.isFinite(ms) && ms >= 0) {
+        player.seekTo(ms);
+      }
     }
     const repeat = get('debugRepeat');
     if (repeat.length > 0) {
-      player.setRepeat(parseInt(repeat, 10) as RepeatMode);
+      const rep = parseInt(repeat, 10);
+      if (Number.isFinite(rep)) {
+        player.setRepeat(rep as RepeatMode);
+      }
     }
     if (get('debugShuffle') === '1') {
       QueueService.get().toggleShuffle();
@@ -103,7 +115,10 @@ async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<str
     }
     const speed = get('debugSpeed');
     if (speed.length > 0) {
-      await player.setSpeed(parseFloat(speed));
+      const sp = parseFloat(speed);
+      if (Number.isFinite(sp)) {
+        await player.setSpeed(sp);
+      }
     }
     if (get('debugAb') === '1') {
       hilog.info(DBG_DOMAIN, DBG_TAG, 'ab -> %{public}s', player.setAbPoint());
@@ -149,7 +164,8 @@ async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<str
         }
       }
       if (src.length > 0) {
-        const n = parseInt(cloneN, 10);
+        const rawN = parseInt(cloneN, 10);
+        const n = Number.isFinite(rawN) ? Math.min(MAX_DEBUG_CLONE_COUNT, Math.max(0, rawN)) : 0;
         // 清理历史 .wav 克隆(扩展名与源不匹配致 parse fail 的旧批次)
         for (let i = 1; i <= 50; i++) {
           try {
@@ -160,20 +176,27 @@ async function runDebugCommands(ctx: common.UIAbilityContext, params: Record<str
         }
         for (let i = 1; i <= n && src.length > 0; i++) {
           const dst = `${dir}/Clone_${String(i).padStart(2, '0')}.flac`;
+          let f: fs.File | null = null;
           try {
-            fs.copyFileSync(src, dst);
+            await fs.copyFile(src, dst);
             // 尾部写独特样本:同源克隆各自内容不同,绕开内容查重(本通道用于滚动/列表大数据验证)
-            const f = fs.openSync(dst, fs.OpenMode.READ_WRITE);
-            const st = fs.statSync(dst);
+            f = await fs.open(dst, fs.OpenMode.READ_WRITE);
+            const st = await fs.stat(f.fd);
             const ab = new ArrayBuffer(1024);
             const dv = new DataView(ab);
             for (let k = 0; k < 512; k++) {
               dv.setInt16(k * 2, Math.round(20000 * Math.sin(2 * Math.PI * (300 + i * 40) * k / 44100)), true);
             }
-            fs.writeSync(f.fd, ab, { offset: Math.max(0, st.size - 1024), length: 1024 });
-            fs.closeSync(f);
+            await fs.write(f.fd, ab, { offset: Math.max(0, st.size - 1024), length: 1024 });
           } catch (e) {
             hilog.warn(DBG_DOMAIN, DBG_TAG, 'clone %{public}d fail %{public}s', i, (e as Error).message);
+          } finally {
+            if (f !== null) {
+              try {
+                fs.closeSync(f);
+              } catch (e2) {
+              }
+            }
           }
         }
         hilog.info(DBG_DOMAIN, DBG_TAG, 'clone done n=%{public}d', n);
@@ -293,14 +316,21 @@ export default class EntryAbility extends UIAbility {
       await ScanService.get().activateImportedUriPermissions();
       const params = wantParamsOf(want);
       await runCardCommands(params);
-      await runDebugCommands(this.context, params);
+      if (BuildProfile.DEBUG) {
+        await runDebugCommands(this.context, params);
+      }
     });
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'onNewWant');
     const params = wantParamsOf(want);
-    runCardCommands(params).then((): Promise<void> => runDebugCommands(this.context, params));
+    runCardCommands(params).then((): Promise<void> => {
+      if (BuildProfile.DEBUG) {
+        return runDebugCommands(this.context, params);
+      }
+      return Promise.resolve();
+    });
   }
 
   onDestroy(): void {

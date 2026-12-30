@@ -90,23 +90,35 @@ export class SystemEngine implements IAudioEngine {
 
   async open(uri: string): Promise<EngineTrackInfo> {
     uri = openTargetOf(uri); // 库键可能带 'uri:' 前缀(picker 授权根)
+    // 立即清零上一曲残留状态,避免切曲初期 ticker 误读旧进度触发 CUE 提前切轨或 A-B 回跳
+    this.lastPosMs = 0;
+    this.durationMs = 0;
+    this.seekTargetMs = -1;
     const p = await this.ensurePlayer();
-    // 复用实例:先 reset 回 idle
+    // 复用实例:先 reset 回 idle,无论是否抛错都确保关闭旧 fd
     if (this.state !== 'idle') {
-      await p.reset();
+      try {
+        await p.reset();
+      } finally {
+        this.closeFd();
+        this.state = 'idle';
+      }
+    } else {
       this.closeFd();
-      this.state = 'idle';
     }
     this.curUri = uri;
     try {
       const f = await fs.open(uri, fs.OpenMode.READ_ONLY);
       this.fd = f.fd;
       p.url = `fd://${this.fd}`;
-      // url 设置是异步迁移,必须等 initialized 事件再 prepare
+      // url 设置是异步迁移,必须等 initialized 事件再 prepare;遇 error/released 立即早退
       const waitInit = async (): Promise<void> => {
         for (let i = 0; i < 50; i++) {
           if (this.state === 'initialized') {
             return;
+          }
+          if (this.state === 'error' || this.state === 'released') {
+            throw new Error(`avplayer entered ${this.state} while initializing`);
           }
           await new Promise<void>((r: () => void) => setTimeout(r, 20));
         }
@@ -151,6 +163,8 @@ export class SystemEngine implements IAudioEngine {
   }
 
   stop(): void {
+    this.lastPosMs = 0;
+    this.seekTargetMs = -1;
     if (this.player !== null && (this.state === 'playing' || this.state === 'paused' || this.state === 'prepared')) {
       this.player.stop().catch((e: BusinessError) => {
         hilog.warn(DOMAIN, TAG, 'stop fail %{public}s', e.message);
@@ -278,6 +292,10 @@ export class SystemEngine implements IAudioEngine {
   }
 
   release(): void {
+    this.lastPosMs = 0;
+    this.durationMs = 0;
+    this.seekTargetMs = -1;
+    this.state = 'released';
     if (this.player !== null) {
       this.player.release().catch((e: BusinessError) => {
         hilog.warn(DOMAIN, TAG, 'release fail %{public}s', e.message);

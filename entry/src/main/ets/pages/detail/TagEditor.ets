@@ -100,8 +100,8 @@ export struct TagEditorDest {
         cur.albumArtist = f.albumArtist.length > 0 ? f.albumArtist : s.albumArtist;
         cur.genre = f.genre.length > 0 ? f.genre : s.genre;
         cur.year = f.year.length > 0 ? f.year : (s.year > 0 ? String(s.year) : '');
-        cur.trackNo = '';
-        cur.discNo = '';
+        cur.trackNo = s.trackNo > 0 ? String(s.trackNo) : '';
+        cur.discNo = s.discNo > 0 ? String(s.discNo) : '';
         const ok = await TagWriter.write(s, cur);
         if (ok) {
           done++;

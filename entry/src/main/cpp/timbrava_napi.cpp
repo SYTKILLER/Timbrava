@@ -402,6 +402,33 @@ static napi_value JVizPoll(napi_env env, napi_callback_info info)
     return result;
 }
 
+template <typename Carrier>
+static napi_value QueueAsyncWorkOrReject(napi_env env, Carrier *c, const char *workName,
+                                         napi_async_execute_callback execCb,
+                                         napi_async_complete_callback compCb)
+{
+    napi_value promise = nullptr;
+    if (napi_create_promise(env, &c->deferred, &promise) != napi_ok) {
+        delete c;
+        return nullptr;
+    }
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, workName, NAPI_AUTO_LENGTH, &name);
+    if (napi_create_async_work(env, nullptr, name, execCb, compCb, c, &c->work) != napi_ok ||
+        napi_queue_async_work(env, c->work) != napi_ok) {
+        if (c->work != nullptr) {
+            napi_delete_async_work(env, c->work);
+        }
+        napi_value errMsg = nullptr;
+        napi_value errObj = nullptr;
+        napi_create_string_utf8(env, "napi async work queue failed", NAPI_AUTO_LENGTH, &errMsg);
+        napi_create_error(env, nullptr, errMsg, &errObj);
+        napi_reject_deferred(env, c->deferred, errObj);
+        delete c;
+    }
+    return promise;
+}
+
 static napi_value JAnalyzeFd(napi_env env, napi_callback_info info)
 {
     size_t argc = 1;
@@ -411,13 +438,7 @@ static napi_value JAnalyzeFd(napi_env env, napi_callback_info info)
     if (argc >= 1) {
         napi_get_value_int32(env, args[0], &c->fd);
     }
-    napi_value promise;
-    napi_create_promise(env, &c->deferred, &promise);
-    napi_value name;
-    napi_create_string_utf8(env, "timbravaAnalyze", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, nullptr, name, ExecuteAnalyze, CompleteAnalyze, c, &c->work);
-    napi_queue_async_work(env, c->work);
-    return promise;
+    return QueueAsyncWorkOrReject(env, c, "timbravaAnalyze", ExecuteAnalyze, CompleteAnalyze);
 }
 
 // ---------------- 波形包络(napi 异步工作,Promise 返回 Float32Array) ----------------
@@ -483,16 +504,11 @@ static napi_value JEnvelopeFd(napi_env env, napi_callback_info info)
         napi_get_value_double(env, args[1], &b);
         c->buckets = static_cast<int>(b);
     }
-    napi_value promise;
-    napi_create_promise(env, &c->deferred, &promise);
-    napi_value name;
-    napi_create_string_utf8(env, "timbravaEnvelope", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, nullptr, name, ExecuteEnvelope, CompleteEnvelope, c, &c->work);
-    napi_queue_async_work(env, c->work);
-    return promise;
+    return QueueAsyncWorkOrReject(env, c, "timbravaEnvelope", ExecuteEnvelope, CompleteEnvelope);
 }
 
-// 调试/验证通道:应用对自己沙箱目录授权(宿主 shell uid 需穿越写入语料)
+#ifdef TIMBRAVA_DEBUG_TOOLS
+// 调试/验证通道(仅 Debug 构建编译与导出):应用对自己沙箱目录授权
 static napi_value JChmodPath(napi_env env, napi_callback_info info)
 {
     size_t argc = 2;
@@ -515,6 +531,7 @@ static napi_value JChmodPath(napi_env env, napi_callback_info info)
     napi_get_boolean(env, rc == 0, &result);
     return result;
 }
+#endif
 
 // ---------------- FLAC 标签写回(napi 异步工作,Promise 返回) ----------------
 
@@ -553,12 +570,21 @@ static void CompleteTags(napi_env env, napi_status status, void *data)
 
 static std::string JsString(napi_env env, napi_value val)
 {
-    char buf[1024];
+    constexpr size_t kMaxJsStrBytes = 64u * 1024u;
     size_t len = 0;
-    if (napi_get_value_string_utf8(env, val, buf, sizeof(buf), &len) != napi_ok) {
+    if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok || len == 0) {
         return "";
     }
-    return std::string(buf, len);
+    if (len > kMaxJsStrBytes) {
+        len = kMaxJsStrBytes;
+    }
+    std::string out(len, '\0');
+    size_t written = 0;
+    if (napi_get_value_string_utf8(env, val, &out[0], len + 1, &written) != napi_ok) {
+        return "";
+    }
+    out.resize(written);
+    return out;
 }
 
 static napi_value JWriteFlacTags(napi_env env, napi_callback_info info)
@@ -581,13 +607,7 @@ static napi_value JWriteFlacTags(napi_env env, napi_callback_info info)
     c->tags.year = pickAt(7);
     c->tags.trackNo = pickAt(8);
     c->tags.discNo = pickAt(9);
-    napi_value promise;
-    napi_create_promise(env, &c->deferred, &promise);
-    napi_value name;
-    napi_create_string_utf8(env, "timbravaTags", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, nullptr, name, ExecuteTags, CompleteTags, c, &c->work);
-    napi_queue_async_work(env, c->work);
-    return promise;
+    return QueueAsyncWorkOrReject(env, c, "timbravaTags", ExecuteTags, CompleteTags);
 }
 
 // ---------------- 文件内容摘要 SHA-256(napi 异步工作,Promise 返回) ----------------
@@ -688,13 +708,7 @@ static napi_value JHashFd(napi_env env, napi_callback_info info)
     if (argc >= 1) {
         napi_get_value_int32(env, args[0], &c->fd);
     }
-    napi_value promise;
-    napi_create_promise(env, &c->deferred, &promise);
-    napi_value name;
-    napi_create_string_utf8(env, "timbravaHash", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, nullptr, name, ExecuteHash, CompleteHash, c, &c->work);
-    napi_queue_async_work(env, c->work);
-    return promise;
+    return QueueAsyncWorkOrReject(env, c, "timbravaHash", ExecuteHash, CompleteHash);
 }
 
 // ---------------- 快速指纹 xxHash3-128(napi 异步工作,Promise 返回) ----------------
@@ -835,13 +849,7 @@ static napi_value JFingerprintFd(napi_env env, napi_callback_info info)
     if (argc >= 2) {
         napi_get_value_bool(env, args[1], &c->full);
     }
-    napi_value promise;
-    napi_create_promise(env, &c->deferred, &promise);
-    napi_value name;
-    napi_create_string_utf8(env, "timbravaFp", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, nullptr, name, ExecuteFp, CompleteFp, c, &c->work);
-    napi_queue_async_work(env, c->work);
-    return promise;
+    return QueueAsyncWorkOrReject(env, c, "timbravaFp", ExecuteFp, CompleteFp);
 }
 
 EXTERN_C_START
@@ -861,7 +869,9 @@ static napi_value Init(napi_env env, napi_value exports)
         {"getTrackInfo", nullptr, JGetTrackInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollEvents", nullptr, JPollEvents, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"shutdown", nullptr, JShutdown, nullptr, nullptr, nullptr, napi_default, nullptr},
+#ifdef TIMBRAVA_DEBUG_TOOLS
         {"chmodPath", nullptr, JChmodPath, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
         {"setPeqEnabled", nullptr, JSetPeqEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setPeqBand", nullptr, JSetPeqBand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setReplayGain", nullptr, JSetReplayGain, nullptr, nullptr, nullptr, napi_default, nullptr},

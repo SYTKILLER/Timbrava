@@ -68,6 +68,8 @@ export class PlayerController {
   private cueAdvancing: boolean = false;  // CUE 区间切换哨兵(seek 生效前 ticker 防重入)
   private autoAdvancing: boolean = false; // 自动推进互斥:末轨 CUE 终点(cueAdvance)与引擎 EOF(TRACK_END)
                                           // 在同一位置相遇时吸收第二发,防连跳两曲/双 recordPlay
+  private playSeq: number = 0;            // 切曲/回退请求代际号:快速切曲时取消过期异步 open,防双引擎同响
+  private playChain: Promise<void> = Promise.resolve(); // 串行化引擎 open/stop,防并发驱动同一引擎实例
 
   private session: avSession.AVSession | null = null;
   private ticker: number = -1;
@@ -223,16 +225,30 @@ export class PlayerController {
   }
 
   private stopEngine(): void {
-    if (this.engine !== null) {
-      this.engine.stop();
-    }
+    this.losslessEngine.clearNext();
+    this.gaplessTargetIdx = -1;
+    this.losslessEngine.stop();
+    this.systemEngine.stop();
   }
 
-  // 打开并播放指定曲目
+  // 打开并播放指定曲目(代际取消 + 串行链,快速连切彻底杜绝双引擎同响)
   async playSong(song: Song, resumeFromMs: number = 0): Promise<void> {
     if (!this.initDone) {
       hilog.warn(DOMAIN, TAG, 'controller 未就绪,忽略 playSong');
       return;
+    }
+    const seq = ++this.playSeq;
+    const task = this.playChain.then((): Promise<void> => this.runPlaySong(song, resumeFromMs, seq))
+      .catch((e: Error): void => {
+        hilog.error(DOMAIN, TAG, 'playSong chain error %{public}s', e.message);
+      });
+    this.playChain = task;
+    await task;
+  }
+
+  private async runPlaySong(song: Song, resumeFromMs: number, seq: number): Promise<void> {
+    if (seq !== this.playSeq) {
+      return; // 已被更新的切曲请求取代,跳过本次 open
     }
     const prevSong = this.currentSong;
     const previousPlayedMs = prevSong !== null ? this.positionMs : 0;
@@ -249,7 +265,12 @@ export class PlayerController {
       info = await target.open(openTargetOf(song.path));
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'engine %{public}d open fail: %{public}s', target.getKind(), (e as Error).message);
+      if (seq !== this.playSeq) {
+        target.stop();
+        return;
+      }
       if (target.getKind() === EngineKind.LOSSLESS) {
+        this.losslessEngine.stop();
         target = this.systemEngine;
         try {
           info = await target.open(openTargetOf(song.path));
@@ -258,10 +279,27 @@ export class PlayerController {
         }
       }
     }
+    if (seq !== this.playSeq) {
+      target.stop();
+      return;
+    }
     if (info === null) {
       this.isPlaying = false;
+      this.syncSessionState();
       this.bumpPlayer();
       return;
+    }
+    // 每曲进度记忆(0.19.0):开档且无显式续播点时,先读记住位置再切换状态
+    if (resumeFromMs === 0 && SettingsService.get().resumePerTrack && !(song.cueEndMs > song.cueStartMs)) {
+      const saved = await Db.get().getTrackPos(song.id);
+      if (seq !== this.playSeq) {
+        target.stop();
+        return;
+      }
+      if (saved > 5000 && (song.durationMs <= 0 || saved < song.durationMs - 5000)) {
+        resumeFromMs = saved;
+        hilog.info(DOMAIN, TAG, 'resume per track song=%{public}d at %{public}dms', song.id, saved);
+      }
     }
     this.engine = target;
     this.engineKind = target.getKind();
@@ -286,14 +324,6 @@ export class PlayerController {
       this.durationMs = info.durationMs > 0 ? info.durationMs : song.durationMs;
     }
     this.positionMs = 0;
-    // 每曲进度记忆(0.19.0):开档且无显式续播点时,从记住处续播(CUE 分轨不做,区间语义另计)
-    if (resumeFromMs === 0 && SettingsService.get().resumePerTrack && !(song.cueEndMs > song.cueStartMs)) {
-      const saved = await Db.get().getTrackPos(song.id);
-      if (saved > 5000 && (song.durationMs <= 0 || saved < song.durationMs - 5000)) {
-        resumeFromMs = saved;
-        hilog.info(DOMAIN, TAG, 'resume per track song=%{public}d at %{public}dms', song.id, saved);
-      }
-    }
     const effectiveResume = cueStart + resumeFromMs;
     if (effectiveResume > 0) {
       target.seek(effectiveResume);
@@ -306,8 +336,11 @@ export class PlayerController {
     target.setBalance(SettingsService.get().balancePct / 100, SettingsService.get().monoMode);
     target.play();
     this.isPlaying = true;
+    // 上一曲统计与进度落库不阻塞新曲起播,避免额外 await 窗口引入切曲竞态
     if (prevSong !== null && previousPlayedMs > 10000 && prevSong.id !== song.id) {
-      await Db.get().recordPlay(prevSong.id, previousPlayedMs);
+      Db.get().recordPlay(prevSong.id, previousPlayedMs).catch((e: Error): void => {
+        hilog.warn(DOMAIN, TAG, 'recordPlay fail %{public}s', e.message);
+      });
     }
     if (prevSong !== null && prevSong.id !== song.id) {
       this.saveTrackPosOf(prevSong.id, previousPlayedMs); // 切曲前记上一曲进度(0.19.0)
@@ -343,52 +376,81 @@ export class PlayerController {
     this.losslessEngine.setCrossfade(settings.crossfadeOn, settings.crossfadeMs);
   }
 
-  // 歌词按需加载:缓存 → 文件头内嵌 → LRCLIB(默认关,显式开关)。完成后 bump + 同步桌面歌词。
+  // 歌词按需加载(全异步 I/O 避免阻塞 UI 主线程):缓存 → 伴生 .lrc → 文件头内嵌 → LRCLIB(默认关)
   private loadLyricsAsync(song: Song): void {
     this.currentLyrics = '';
     this.lyricsLoadedFor = song.id;
-    Db.get().getLyricsCache(song.id).then((cached: string): void => {
-      if (this.lyricsLoadedFor !== song.id) {
-        return; // 已切曲
-      }
-      if (cached.length > 0) {
-        this.currentLyrics = cached;
-        this.syncSessionNowPlaying();
-        this.bumpPlayer();
-        return;
-      }
-      // 伴生 .lrc(同目录同名;Poweramp/Musicolet/foobar 等通行惯例)——零操作歌词来源(0.16.0)
-      const sidecar = `${song.path.substring(0, song.path.lastIndexOf('.'))}.lrc`;
-      try {
-        const sf = fs.openSync(openTargetOf(sidecar), fs.OpenMode.READ_ONLY);
+    this.runLoadLyrics(song).catch((e: Error): void => {
+      hilog.warn(DOMAIN, TAG, 'loadLyricsAsync fail %{public}s', e.message);
+    });
+  }
+
+  private async runLoadLyrics(song: Song): Promise<void> {
+    const cached = await Db.get().getLyricsCache(song.id);
+    if (this.lyricsLoadedFor !== song.id) {
+      return;
+    }
+    if (cached.length > 0) {
+      this.currentLyrics = cached;
+      this.syncSessionNowPlaying();
+      this.bumpPlayer();
+      return;
+    }
+    // 伴生 .lrc(同目录同名;仅非 uri: 且文件名含扩展名时查找,避免无点路径误拼 ".lrc")
+    if (!song.path.startsWith('uri:')) {
+      const slash = song.path.lastIndexOf('/');
+      const dot = song.path.lastIndexOf('.');
+      if (dot > slash) {
+        const sidecar = `${song.path.substring(0, dot)}.lrc`;
+        let sf: fs.File | null = null;
         try {
-          const sst = fs.statSync(sf.fd);
-          const sbuf = new ArrayBuffer(Math.min(sst.size, 512 * 1024));
-          fs.readSync(sf.fd, sbuf);
-          const sdec = new util.TextDecoder('utf-8');
-          const lrcText = sdec.decodeToString(new Uint8Array(sbuf));
-          if (lrcText.trim().length > 0) {
-            this.currentLyrics = lrcText;
-            Db.get().putLyricsCache(song.id, lrcText);
-            this.syncSessionNowPlaying();
-            this.bumpPlayer();
-            hilog.info(DOMAIN, TAG, 'lyrics from sidecar lrc song=%{public}d len=%{public}d', song.id, lrcText.length);
-            return;
+          sf = await fs.open(openTargetOf(sidecar), fs.OpenMode.READ_ONLY);
+          const sst = await fs.stat(sf.fd);
+          const readLen = Math.min(sst.size, 512 * 1024);
+          if (readLen > 0) {
+            const sbuf = new ArrayBuffer(readLen);
+            const n = await fs.read(sf.fd, sbuf);
+            if (this.lyricsLoadedFor !== song.id) {
+              return;
+            }
+            const sdec = new util.TextDecoder('utf-8');
+            const lrcText = sdec.decodeToString(new Uint8Array(sbuf, 0, n));
+            if (lrcText.trim().length > 0) {
+              this.currentLyrics = lrcText;
+              Db.get().putLyricsCache(song.id, lrcText);
+              this.syncSessionNowPlaying();
+              this.bumpPlayer();
+              hilog.info(DOMAIN, TAG, 'lyrics from sidecar lrc song=%{public}d len=%{public}d', song.id, lrcText.length);
+              return;
+            }
           }
+        } catch (e2) {
+          // 无伴生文件:继续内嵌提取
         } finally {
-          try {
-            fs.closeSync(sf);
-          } catch (e3) {
+          if (sf !== null) {
+            try {
+              fs.closeSync(sf);
+            } catch (e3) {
+            }
           }
         }
-      } catch (e2) {
-        // 无伴生文件/URI 歌曲目录不可达:继续常规链路
       }
-      let file: fs.File | null = null;
-      try {
-        file = fs.openSync(openTargetOf(song.path), fs.OpenMode.READ_ONLY);
-        const buf = new ArrayBuffer(4 * 1024 * 1024);
-        const n = fs.readSync(file.fd, buf);
+    }
+    if (this.lyricsLoadedFor !== song.id) {
+      return;
+    }
+    // 文件头内嵌歌词(异步按需读入,上限 4MB,避免主线程同步分配/读取致切曲掉帧)
+    let file: fs.File | null = null;
+    try {
+      file = await fs.open(openTargetOf(song.path), fs.OpenMode.READ_ONLY);
+      const st = await fs.stat(file.fd);
+      const readLen = Math.min(st.size, 4 * 1024 * 1024);
+      if (readLen > 0) {
+        const buf = new ArrayBuffer(readLen);
+        const n = await fs.read(file.fd, buf);
+        if (this.lyricsLoadedFor !== song.id) {
+          return;
+        }
         const text = extractLyricsFromHead(new Uint8Array(buf, 0, n));
         if (text.length > 0) {
           this.currentLyrics = text;
@@ -398,31 +460,32 @@ export class PlayerController {
           hilog.info(DOMAIN, TAG, 'lyrics extracted song=%{public}d len=%{public}d', song.id, text.length);
           return;
         }
-      } catch (e) {
-        hilog.warn(DOMAIN, TAG, 'loadLyrics fail %{public}s', (e as Error).message);
-      } finally {
-        if (file !== null) {
-          try {
-            fs.closeSync(file);
-          } catch (e2) {
-          }
+      }
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'loadLyrics fail %{public}s', (e as Error).message);
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e2) {
         }
       }
-      // 联网歌词(LRCLIB,默认关)
-      if (SettingsService.get().onlineLyrics) {
-        LrcLibClient.fetch(song.displayArtist(), song.displayTitle(), song.displayAlbum(), song.durationMs)
-          .then((lrc: string): void => {
-            if (this.lyricsLoadedFor !== song.id || lrc.length === 0) {
-              return;
-            }
-            this.currentLyrics = lrc;
-            Db.get().putLyricsCache(song.id, lrc);
-            this.syncSessionNowPlaying();
-            this.bumpPlayer();
-            hilog.info(DOMAIN, TAG, 'lyrics from lrclib song=%{public}d len=%{public}d', song.id, lrc.length);
-          });
+    }
+    if (this.lyricsLoadedFor !== song.id) {
+      return;
+    }
+    // 联网歌词(LRCLIB,默认关)
+    if (SettingsService.get().onlineLyrics) {
+      const lrc = await LrcLibClient.fetch(song.displayArtist(), song.displayTitle(), song.displayAlbum(), song.durationMs);
+      if (this.lyricsLoadedFor !== song.id || lrc.length === 0) {
+        return;
       }
-    });
+      this.currentLyrics = lrc;
+      Db.get().putLyricsCache(song.id, lrc);
+      this.syncSessionNowPlaying();
+      this.bumpPlayer();
+      hilog.info(DOMAIN, TAG, 'lyrics from lrclib song=%{public}d len=%{public}d', song.id, lrc.length);
+    }
   }
 
   private async onEngineEvent(ev: EngineEventData): Promise<void> {
@@ -451,26 +514,51 @@ export class PlayerController {
       await this.onInterruptHint(ev.hint);
     } else if (ev.kind === EngineEventKind.ERROR) {
       hilog.error(DOMAIN, TAG, 'engine error %{public}s', ev.message);
-      // 播放中错误:尝试系统引擎兜底续播
+      // 播放中错误:串行化并受 playSeq 保护地回退至系统引擎续播(先停无损引擎、补 cueStart、同步倍速/音量/AVSession)
       if (this.engine !== null && this.engine.getKind() === EngineKind.LOSSLESS && this.currentSong !== null) {
-        const resumeAt = this.positionMs;
+        const song = this.currentSong;
+        const resumeAt = Math.max(0, this.positionMs);
+        const seq = ++this.playSeq;
         hilog.warn(DOMAIN, TAG, 'lossless error → fallback to system at %{public}dms', resumeAt);
-        try {
-          await this.systemEngine.open(openTargetOf(this.currentSong.path));
-          this.engine = this.systemEngine;
-          this.engineKind = EngineKind.SYSTEM;
-          this.engineInfo = L($r('app.string.engine_fallback'));
-          if (resumeAt > 0) {
-            this.systemEngine.seek(resumeAt);
+        const task = this.playChain.then(async (): Promise<void> => {
+          if (seq !== this.playSeq) {
+            return;
           }
-          this.systemEngine.play();
-          this.isPlaying = true;
-          this.bumpPlayer();
-        } catch (e) {
-          hilog.error(DOMAIN, TAG, 'fallback fail %{public}s', (e as Error).message);
-          this.isPlaying = false;
-          this.bumpPlayer();
-        }
+          this.losslessEngine.clearNext();
+          this.gaplessTargetIdx = -1;
+          this.losslessEngine.stop();
+          try {
+            await this.systemEngine.open(openTargetOf(song.path));
+            if (seq !== this.playSeq) {
+              this.systemEngine.stop();
+              return;
+            }
+            this.engine = this.systemEngine;
+            this.engineKind = EngineKind.SYSTEM;
+            this.engineInfo = L($r('app.string.engine_fallback'));
+            const cueStart = song.cueStartMs > 0 ? song.cueStartMs : 0;
+            const effectiveSeek = cueStart + resumeAt;
+            if (effectiveSeek > 0) {
+              this.systemEngine.seek(effectiveSeek);
+            }
+            this.systemEngine.setSpeed(this.speed);
+            this.systemEngine.setVolume(this.volume);
+            this.systemEngine.play();
+            this.isPlaying = true;
+            this.syncSessionNowPlaying();
+            this.syncSessionState();
+            this.bumpPlayer();
+          } catch (e) {
+            hilog.error(DOMAIN, TAG, 'fallback fail %{public}s', (e as Error).message);
+            if (seq === this.playSeq) {
+              this.isPlaying = false;
+              this.syncSessionState();
+              this.bumpPlayer();
+            }
+          }
+        });
+        this.playChain = task;
+        await task;
       }
     } else if (ev.kind === EngineEventKind.SEEK_DONE) {
       // hint 为文件绝对位置:CUE 分轨要减 cueStart 换算成区间内位置(否则 seek 后进度条跳出区间,

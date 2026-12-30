@@ -7,6 +7,27 @@
 
 ## [Unreleased]
 
+### Fixed(0.25.2 代码审查 Wave 0+1 专项:安全加固 / 防文件与库损毁 / Native 并发崩溃 / PEQ 与核心播放修复)
+
+- **安全加固（SEC-P0-01 / CPP-P0-05）**：`EntryAbility.runDebugCommands()` 与 `ScanService.ensureSandboxRoot()` 权限修改改由 `BuildProfile.DEBUG` 严格守卫，正式包彻底关闭外部 `Want` 调试命令入口；`timbrava_napi.cpp` 的 `JChmodPath` 改用 `#ifdef TIMBRAVA_DEBUG_TOOLS` 隔离（仅 `CMakeLists.txt` `Debug` 构建定义）且移除 `0o777`；Debug 模式下 `debugClone` 增加上限（≤200）、异步拷贝与 `finally` 关 fd。
+- **FLAC 标签写回全链路安全化（CPP-P0-01 / NEW-P0-02 / SVC-P0-01 / NEW-P1-01 / UI-P1-04）**：
+  - `flac_tag_writer.cpp`：解析既有 `VORBIS_COMMENT` 并原样保留 vendor 与所有非管理扩展键（ReplayGain/LYRICS/MUSICBRAINZ 等）；修复尾块 `VORBIS_COMMENT` `continue` 跳过 `if (last) break;` 的越界读音频帧缺陷；补齐 `!sawLast` 报错、64MB 总元数据上限与 16MB 单块上限、`fflush` → `fsync` → `fclose` 校验、首尾音频帧实解码校验及 `rename` 后父目录 `fsync`。
+  - `TagWriter.ets`：临时文件改建在源音频同目录加随机后缀消除跨盘 `EXDEV` 与同毫秒碰撞；`reindex()` 补 `if (!meta.ok) return;` 早退，并按 `cueStartMs === 0 && cueEndMs < 0` 严格保护 CUE 分轨的 `title`/`track_no`/`disc_no`/`duration_ms`。
+  - `TagEditor.ets`：批量保存保留各曲原有 `trackNo`/`discNo`，不再以空串抹除磁盘音轨/碟号。
+- **数据库迁移与 CUE 重扫防丢数据（DATA-P0-01 / DATA-P0-02）**：
+  - `Db.init()` 改为先执行 `SQL_CREATE` 建表后再执行 `migrateSongsUnique()`；重建 `songs` 表全程包入事务、通过 `PRAGMA table_info(songs)` 按显式公共列名拷贝至完整 29 列结构并重建全部 `idx_songs_*` 索引。
+  - `ScanService.parseCueFile()` 补齐 `AND cue_end_ms = -1`，修复每次重扫误删重建 CUE 第 1 轨导致收藏/歌单/统计永久丢失。
+- **Native 音频引擎并发崩溃与核心功能修复（CPP-P0-02 / NEW-P0-03 / CPP-P0-03 / NEW-P0-01 / CPP-P1-02 / CPP-P0-04 / CPP-P1-03 / CPP-P1-04 / CPP-P1-08 / CPP-P1-09）**：
+  - **修复 31 段 PEQ 全局死代码**：`Engine::setPeqEnabled()` 补调 `timbrava::dspSetPeqEnabled(on)`；整型直通渲染分支在播放中启用 DSP 时就地走 F32→DSP→回包路径，关闭即回归比特完美直通。
+  - **修复 DSD256 采样率拼写错误**：`dsd_decoder.cpp` `parseDsf()`/`parseDff()` 两处 `11353600` 修正为标准 `11289600`。
+  - **消除重采样与 Crossfade 跨线程崩溃**：`setSpeed()`/`applySeek()` 改为经原子代次通知渲染回调独占复位 `resFifo_`/`resCarryBuf_`；Crossfade 状态抽离为独立 `std::shared_ptr<CrossfadeSession>`，供数线程不捕获 `this`，消除超时 `detach()` 后 UAF。
+  - **消除 DSP/Viz/Engine/NAPI 数据竞争与泄漏**：`dspSetSkipSilence` 交由音频线程按 epoch 复位门控；ReplayGain 分析抽离独立 `DspAnalyzer` 消除全局向量竞争；`viz.cpp` 改三槽无锁单向三缓冲+原子重置，修复 `snap.peak` 恒 0、`rmsDb` 误用 `10*log10`、低采样率高频死寂与 `>8ch` 步进错位；`wakeCv_` 补锁与谓词、`info_` 镜像原子只读；NAPI 5 处异步工作统一判错清理并 reject，`JsString()` 改为两段式动态读取防静默截断；`CMakeLists.txt` 显式启用 C++17。
+- **播放控制与系统引擎加固（SVC-P0-03 / SVC-P1-01 / SVC-P1-02 / SVC-P1-03）**：
+  - `PlayerController.playSong()` 与无损→系统回退引入 `playSeq` 代际取消 + `playChain` 串行链，彻底杜绝快速切曲双引擎同响；回退链路补停无损引擎、补加 `cueStart` 并同步倍速/音量/AVSession。
+  - `SystemEngine.open()` 开头即清零 `lastPosMs`/`durationMs`/`seekTargetMs` 并确保关闭旧 fd，`waitInit()` 遇 `error`/`released` 立即早退。
+  - `PlayerController` 伴生 `.lrc` 与 4MB 音频头内嵌歌词提取改全异步 I/O，修复无扩展名路径误拼 `".lrc"`。
+- 版本号 0.25.2 / versionCode 25002。
+
 ### Fixed(0.25.1 频谱区不挂载/不卸载:引擎侧条件镜像化)
 
 - **频谱可视化"只开频谱、关波形进度条时不显示"实因:频谱区 if 的引擎侧条件非响应式(0.24.0「关闭不消失」同根残留的后半)**。频谱区挂载条件中引擎侧判断 `vizNow()` 直读 `PlayerController` 普通字段(`engineKind`/`currentSong`),不被状态代理追踪——ArkUI 最小化更新下,切歌/引擎切换(gapless 自动推进、错误兜底回系统引擎)均不触发该 `if` 重估:页面打开时是 mp3/系统引擎、之后再切到无损曲,频谱区**永不挂载**;反向(无损→系统引擎)永不卸载。0.25.0 只修了 vizPref 开关那半(菜单 Toggle 即时卸载),引擎侧这半漏网。模拟器插桩实证:vizDiag 仅在页首 build 打印一次,`playSong [flac]` 后零重估;波形条正常是因为其条件读的是被追踪的 `waveVer`/`wavePref` @State——"波形开着频谱就好"是测试流程巧合,与 wave 无关。修复:引擎侧条件镜像为 `@State vizEngineOk`,由 `refreshSongMirrors`(切歌/gapless 推进/兜底统一入口)落镜像,删除 `vizNow()`;模拟器回归三态通过(mp3 打开→切 flac 挂载 / flac→ogg 卸载 / viz=on+wave=off+flac 组合正常)。

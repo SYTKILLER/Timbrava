@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.5.0)
 project(timbrava_core)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 
 include_directories(${NATIVERENDER_ROOT_PATH}
@@ -18,5 +21,9 @@ add_library(timbrava_core SHARED
             src/audio_output.cpp
             src/viz.cpp
             third_party/xxhash.c)
+
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_definitions(timbrava_core PRIVATE TIMBRAVA_DEBUG_TOOLS=1)
+endif()
 
 target_link_libraries(timbrava_core PUBLIC libohaudio.so libhilog_ndk.z.so libace_napi.z.so libohcrypto.so)

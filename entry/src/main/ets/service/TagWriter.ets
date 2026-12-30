@@ -51,7 +51,10 @@ export class TagWriter {
       hilog.error(DOMAIN, TAG, 'no uiAbilityContext');
       return false;
     }
-    const tmpPath = `${ctx.cacheDir}/tagtmp_${Date.now()}.flac`;
+    const slash = song.path.lastIndexOf('/');
+    const parentDir = slash > 0 ? song.path.substring(0, slash) : (slash === 0 ? '/' : ctx.cacheDir);
+    const nonce = `${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
+    const tmpPath = `${parentDir}/.timbrava_tagtmp_${nonce}.flac`;
     try {
       const m = timbravaCore as NativeTagModule;
       const r = await m.writeFlacTags(song.path, tmpPath, f.title, f.artist, f.album, f.albumArtist,
@@ -87,30 +90,39 @@ export class TagWriter {
       };
       const name = path.substring(path.lastIndexOf('/') + 1);
       const meta: SongMeta = parseAudioMeta(name, size, readAt, readAt);
+      if (!meta.ok) {
+        hilog.warn(DOMAIN, TAG, 'reindex skip: parseAudioMeta failed for %{public}s', name);
+        return;
+      }
       const rows = await Db.get().querySongs('path = ?', [path], '', 100, 0);
       for (const row of rows) {
+        const isWhole = row.cueStartMs === 0 && row.cueEndMs < 0;
         const bucket: relationalStore.ValuesBucket = {};
-        if (meta.title.length > 0) {
+        if (isWhole && meta.title.length > 0) {
           bucket['title'] = meta.title;
         }
-        bucket['artist'] = meta.artist;
+        if (isWhole || row.artist.length === 0) {
+          bucket['artist'] = meta.artist;
+        }
         bucket['album'] = meta.album;
         bucket['album_artist'] = meta.albumArtist;
         bucket['genre'] = meta.genre;
         if (meta.year > 0) {
           bucket['year'] = meta.year;
         }
-        if (meta.trackNo > 0) {
-          bucket['track_no'] = meta.trackNo;
-        }
-        if (meta.discNo > 0) {
-          bucket['disc_no'] = meta.discNo;
-        }
-        if (meta.durationMs > 0 && row.cueStartMs === 0) {
-          bucket['duration_ms'] = meta.durationMs;
-          bucket['sample_rate'] = meta.sampleRate;
-          bucket['bit_depth'] = meta.bitDepth;
-          bucket['channels'] = meta.channels;
+        if (isWhole) {
+          if (meta.trackNo > 0) {
+            bucket['track_no'] = meta.trackNo;
+          }
+          if (meta.discNo > 0) {
+            bucket['disc_no'] = meta.discNo;
+          }
+          if (meta.durationMs > 0) {
+            bucket['duration_ms'] = meta.durationMs;
+            bucket['sample_rate'] = meta.sampleRate;
+            bucket['bit_depth'] = meta.bitDepth;
+            bucket['channels'] = meta.channels;
+          }
         }
         await Db.get().updateSongFields(row.id, bucket);
       }

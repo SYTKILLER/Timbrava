@@ -417,14 +417,20 @@ void dspProcessInterleavedF32(float *data, size_t frameCount) {
     if (data == nullptr || frameCount == 0) return;
     const DspParams &p = *acquireParams();
 
-    // 状态代次变化(prepare / PEQ 开关)→ 由音频线程自行清零,避免跨线程竞争
+    // 状态代次变化(prepare / PEQ 或跳过静音开关)→ 由音频线程自行清零,避免跨线程竞争
     if (p.stateEpoch != g_lastEpoch) {
         for (int c = 0; c < kDspMaxChannels; ++c) {
             for (int b = 0; b < kPeqBandCount; ++b) {
                 g_state[c][b] = BiquadState{};
             }
         }
+        g_gateGain = 1.0f;
+        g_silenceRun = 0;
         g_lastEpoch = p.stateEpoch;
+    }
+    if (!p.skipSilence) {
+        g_gateGain = 1.0f;
+        g_silenceRun = 0;
     }
 
     const int ch = p.channels;
@@ -504,11 +510,9 @@ void dspSetPeqEnabled(bool enabled) {
 
 void dspSetSkipSilence(bool enabled) {
     std::lock_guard<std::mutex> lk(g_configMutex);
-    g_config.skipSilence = enabled;
-    if (!enabled) {
-        g_gateGain = 1.0f; // 复位门(音频线程也读,但原子 float 语义可接受:
-                           // 极端竞态下至多多压一帧渐变,无爆音风险)
-        g_silenceRun = 0;
+    if (g_config.skipSilence != enabled) {
+        g_config.skipSilence = enabled;
+        ++g_config.stateEpoch; // 由音频线程独占复位 g_gateGain / g_silenceRun,消除数据竞争
     }
     publishParams();
 }
@@ -544,77 +548,84 @@ const float *dspPeqDefaultFreqs() {
 // ---------------- 全曲响度分析(ReplayGain 扫描器) ----------------
 // P2 近似:未加等响(Y1988)权重,直接对 50ms 块取 RMS;增益公式
 // gain_dB = -18 - p95RMS_dB(ReplayGain 2.0 参考 -18 LUFS 的简化)。
-// 音频线程无关,控制线程调用;状态静态存储。
 
 namespace {
-std::vector<float> g_anaBlockDb;   // 各 50ms 块的 dBFS RMS
-double g_anaSumSq = 0.0;           // 全曲平方和(备用/.album 均值)
-uint64_t g_anaCount = 0;           // 全曲样本计数
-float g_anaPeak = 0.0f;
-std::vector<float> g_anaCarry;     // 跨块帧携带(块边界对齐 50ms)
 constexpr size_t kAnaBlockFrames = 2400; // 50ms @48k;其他采样率按时间折算
+std::mutex g_anaMutex;
+DspAnalyzer g_legacyAnalyzer;
 } // namespace
 
-void dspAnalyzeReset() {
-    std::lock_guard<std::mutex> lk(g_configMutex);
-    g_anaBlockDb.clear();
-    g_anaSumSq = 0.0;
-    g_anaCount = 0;
-    g_anaPeak = 0.0f;
-    g_anaCarry.clear();
+void DspAnalyzer::reset() {
+    blockDb_.clear();
+    carry_.clear();
+    sumSq_ = 0.0;
+    count_ = 0;
+    peak_ = 0.0f;
 }
 
-void dspAnalyzeBlock(const float *data, size_t frameCount, int channels) {
+void DspAnalyzer::addBlock(const float *data, size_t frameCount, int channels) {
     if (data == nullptr || frameCount == 0 || channels <= 0) {
         return;
     }
     const size_t total = frameCount * static_cast<size_t>(channels);
     for (size_t i = 0; i < total; ++i) {
         const float a = data[i] < 0.0f ? -data[i] : data[i];
-        if (a > g_anaPeak) {
-            g_anaPeak = a;
+        if (a > peak_) {
+            peak_ = a;
         }
-        g_anaSumSq += static_cast<double>(data[i]) * static_cast<double>(data[i]);
+        sumSq_ += static_cast<double>(data[i]) * static_cast<double>(data[i]);
     }
-    g_anaCount += total;
+    count_ += total;
 
-    // 50ms 块 RMS(按帧计,折算到当前块长)
-    g_anaCarry.insert(g_anaCarry.end(), data, data + total);
-    const size_t framesInCarry = g_anaCarry.size() / static_cast<size_t>(channels);
-    const size_t blockFrames = kAnaBlockFrames; // 固定帧数块(时间随采样率浮动,可接受)
+    carry_.insert(carry_.end(), data, data + total);
+    const size_t framesInCarry = carry_.size() / static_cast<size_t>(channels);
+    const size_t blockFrames = kAnaBlockFrames;
     size_t offset = 0;
     while (framesInCarry - offset >= blockFrames) {
         double sum = 0.0;
         const size_t n = blockFrames * static_cast<size_t>(channels);
         for (size_t i = 0; i < n; ++i) {
-            sum += static_cast<double>(g_anaCarry[offset * static_cast<size_t>(channels) + i]) *
-                   static_cast<double>(g_anaCarry[offset * static_cast<size_t>(channels) + i]);
+            const double s = static_cast<double>(carry_[offset * static_cast<size_t>(channels) + i]);
+            sum += s * s;
         }
         const double rms = std::sqrt(sum / static_cast<double>(n));
-        g_anaBlockDb.push_back(static_cast<float>(20.0 * std::log10(rms > 1e-9 ? rms : 1e-9)));
+        blockDb_.push_back(static_cast<float>(20.0 * std::log10(rms > 1e-9 ? rms : 1e-9)));
         offset += blockFrames;
     }
     if (offset > 0) {
-        g_anaCarry.erase(g_anaCarry.begin(),
-                         g_anaCarry.begin() + static_cast<long>(offset * static_cast<size_t>(channels)));
+        carry_.erase(carry_.begin(),
+                     carry_.begin() + static_cast<long>(offset * static_cast<size_t>(channels)));
     }
 }
 
-void dspAnalyzeFinish(float *outRmsDb, float *outPeak) {
-    std::lock_guard<std::mutex> lk(g_configMutex);
+void DspAnalyzer::finish(float *outRmsDb, float *outPeak) const {
     if (outRmsDb == nullptr || outPeak == nullptr) {
         return;
     }
-    *outPeak = g_anaPeak;
-    if (g_anaBlockDb.empty()) {
+    *outPeak = peak_;
+    if (blockDb_.empty()) {
         *outRmsDb = -90.0f;
         return;
     }
-    // 95 分位(响度取块 RMS 的高分位,符合 ReplayGain 语义)
-    std::vector<float> sorted = g_anaBlockDb;
+    std::vector<float> sorted = blockDb_;
     std::sort(sorted.begin(), sorted.end());
     const size_t idx = static_cast<size_t>(0.95 * static_cast<double>(sorted.size() - 1));
     *outRmsDb = sorted[idx];
+}
+
+void dspAnalyzeReset() {
+    std::lock_guard<std::mutex> lk(g_anaMutex);
+    g_legacyAnalyzer.reset();
+}
+
+void dspAnalyzeBlock(const float *data, size_t frameCount, int channels) {
+    std::lock_guard<std::mutex> lk(g_anaMutex);
+    g_legacyAnalyzer.addBlock(data, frameCount, channels);
+}
+
+void dspAnalyzeFinish(float *outRmsDb, float *outPeak) {
+    std::lock_guard<std::mutex> lk(g_anaMutex);
+    g_legacyAnalyzer.finish(outRmsDb, outPeak);
 }
 
 

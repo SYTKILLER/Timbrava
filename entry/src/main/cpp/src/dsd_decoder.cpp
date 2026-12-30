@@ -181,7 +181,7 @@ bool DsdDecoder::parseDsf()
         OH_LOG_Print(LOG_APP, LOG_WARN, 0, LOG_TAG, "dsf bad channelNum %{public}d", channelNum);
         return false;
     }
-    if (rate != 2822400 && rate != 5644800 && rate != 11353600) {
+    if (rate != 2822400 && rate != 5644800 && rate != 11289600) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0, LOG_TAG, "dsf unsupported rate %{public}d", rate);
         return false;
     }
@@ -281,7 +281,7 @@ bool DsdDecoder::parseDff()
                      rate, channels);
         return false;
     }
-    if (rate != 2822400 && rate != 5644800 && rate != 11353600) {
+    if (rate != 2822400 && rate != 5644800 && rate != 11289600) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0, LOG_TAG, "dff unsupported rate %{public}d", rate);
         return false;
     }

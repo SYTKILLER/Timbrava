@@ -18,6 +18,7 @@ import { L } from '../common/Lang';
 import { openTargetOf } from '../common/PathUtil';
 import { LrcLibClient } from '../service/LrcLibClient';
 import { SettingsService } from '../service/SettingsService';
+import BuildProfile from 'BuildProfile';
 
 const TAG = '[Timbrava][Scan]';
 
@@ -31,6 +32,7 @@ const DOMAIN = 0x0001;
 interface NativeHashModule {
   hashFd(fd: number): Promise<string>;
   fingerprintFd(fd: number, full: boolean): Promise<string>;
+  chmodPath?: (path: string, mode: number) => boolean;
 }
 
 export class ScanService {
@@ -315,14 +317,19 @@ export class ScanService {
         return;
       }
     }
-    // 宿主 shell 写入授权(P0 验证通道同款):祖先链(files←entry←haps)需 o+x 才能穿越
-    try {
-      timbravaCore.chmodPath(this.context.filesDir, 0o775);
-      timbravaCore.chmodPath(`${this.context.filesDir}/..`, 0o775);
-      timbravaCore.chmodPath(`${this.context.filesDir}/../..`, 0o775);
-      timbravaCore.chmodPath(dir, 0o777);
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'chmod fail %{public}s', (e as Error).message);
+    // 宿主 shell 写入授权(仅 Debug 构建启用;Release 构建 native 不导出 chmodPath)
+    if (BuildProfile.DEBUG) {
+      try {
+        const dbg = timbravaCore as NativeHashModule;
+        if (dbg.chmodPath !== undefined) {
+          dbg.chmodPath(this.context.filesDir, 0o775);
+          dbg.chmodPath(`${this.context.filesDir}/..`, 0o775);
+          dbg.chmodPath(`${this.context.filesDir}/../..`, 0o775);
+          dbg.chmodPath(dir, 0o775);
+        }
+      } catch (e) {
+        hilog.warn(DOMAIN, TAG, 'chmod fail %{public}s', (e as Error).message);
+      }
     }
     const roots = await Db.get().getRootFolders();
     const exists = roots.find((r: RootFolder): boolean => r.value === dir);
@@ -992,8 +999,8 @@ export class ScanService {
             hilog.warn(DOMAIN, TAG, 'cue audio fp fail %{public}s', (e as Error).message);
           }
         }
-        // 清掉同 path 整轨行(先扫到音频后扫到 cue 的顺序),分轨为准
-        const fullRow = await Db.get().querySongs('path = ? AND cue_start_ms = 0', [audioKey], '', 1, 0);
+        // 清掉同 path 整轨行(先扫到音频后扫到 cue 的顺序),分轨为准(必须限定 cue_end_ms = -1,避免误删 CUE 首轨)
+        const fullRow = await Db.get().querySongs('path = ? AND cue_start_ms = 0 AND cue_end_ms = -1', [audioKey], '', 1, 0);
         if (fullRow.length > 0) {
           await Db.get().removeSongCompletely(fullRow[0].id);
           hilog.info(DOMAIN, TAG, 'cue replaces fulltrack row %{public}s', audioKey);

@@ -16,6 +16,8 @@
 #define TIMBRAVA_DSP_H
 
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 namespace timbrava {
 
@@ -96,9 +98,22 @@ void dspSetReplayGain(float trackGainDb, float trackPeak, float albumGainDb,
 // 该阶段精确旁路(逐位直通不受影响)。
 void dspSetBalance(float balance, bool mono);
 
-// 全曲响度分析(ReplayGain 扫描器):对整曲交错 F32 PCM 分块测响度,
-// 返回 95 分位块 RMS(dB,未加等响权重,P2 近似)与线性峰值。
-// 分块调用:每块调 dspAnalyzeBlock,结束后 dspAnalyzeFinish 取结果。
+// 全曲响度分析(ReplayGain 扫描器):独立实例,支持多线程并发分析无共享全局态。
+class DspAnalyzer {
+public:
+    void reset();
+    void addBlock(const float *data, size_t frameCount, int channels);
+    void finish(float *outRmsDb, float *outPeak) const;
+
+private:
+    std::vector<float> blockDb_;
+    std::vector<float> carry_;
+    double sumSq_ = 0.0;
+    uint64_t count_ = 0;
+    float peak_ = 0.0f;
+};
+
+// 兼容旧全局接口(内部加锁委托至全局 DspAnalyzer)
 void dspAnalyzeReset();
 void dspAnalyzeBlock(const float *data, size_t frameCount, int channels);
 void dspAnalyzeFinish(float *outRmsDb, float *outPeak);

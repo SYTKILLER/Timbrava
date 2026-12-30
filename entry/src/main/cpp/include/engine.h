@@ -20,6 +20,21 @@ namespace timbrava {
 
 enum class EngineMode { IDLE, READY, PLAYING, PAUSED };
 
+// 单次 crossfade 独立会话:由 Engine 与 xfThread 共同以 shared_ptr 持有,
+// 超时 detach 时旧线程仅读写自有会话,永不触碰 Engine::this 或新会话(根治 UAF)。
+struct CrossfadeSession {
+    RingBuffer ring2{4u * 1024u * 1024u};
+    std::mutex m;
+    std::condition_variable cv;
+    std::unique_ptr<IDecoder> decoder;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> promoted{false};
+    std::atomic<bool> threadLive{true};
+    std::atomic<int64_t> written{0};
+    int64_t fadeFrames = 0;
+    int64_t totalFrames = 0;
+};
+
 class Engine {
 public:
     static Engine &instance();
@@ -66,19 +81,23 @@ private:
 
     void ensureThread();
     void decodeLoop();
+    void notifyWake();
+    void syncInfoAtomicsLocked();
+    void requestResamplerReset(int64_t startFrame);
     void consumeGaplessFrames(int64_t frames);
     void pushEvent(const std::string &json);
     void applySeek();
-    // crossfade(0.23.0):xf 线程解码下一曲 → ring2_;渲染回调混音。必须持 stateM_ 调用。
+    // crossfade(0.23.0):xf 线程解码下一曲 → session->ring2;渲染回调混音。必须持 stateM_ 调用。
     void engageCrossfadeLocked(std::unique_ptr<IDecoder> inc, int64_t fadeFrames);
     // 中止过渡(abortFade 后旧流/新流语义见实现);adoptDecoder=true 时把 xf 解码器收回主链
     // (seek 场景:UI 时间轴已切新曲)。返回是否回收了未用完的解码器。
     bool abortFadeLocked(bool adoptDecoder);
-    // 渲染回调混音读:旧 ring_ + 新 ring2_ 各取 frames 帧,F32 加权合成。返回混音帧数。
+    // 渲染回调混音读:旧 ring_ + 新 session->ring2 各取 frames 帧,F32 加权合成。返回混音帧数。
     size_t xfMixRead(uint8_t *out, size_t frames, int channels, OutputFormat srcFmt);
 
-    // crossfade 状态(xfM_ 保护可变体;atomic 供渲染/解码线程快查)。锁序:stateM_ → xfM_
+    // crossfade 状态(xfM_ 仅保护 xfSession_ 指针交接;锁序:stateM_ → xfM_ → session->m)
     std::mutex xfM_;
+    std::shared_ptr<CrossfadeSession> xfSession_;
     std::atomic<bool> xfEnabled_{false};
     std::atomic<int> xfMs_{0};
     std::atomic<bool> f32Render_{false}; // 当前渲染格式是否 F32(openTrack 决定;混音仅在 F32 域可行)
@@ -87,14 +106,8 @@ private:
     std::atomic<bool> xfPromoted_{false}; // 新曲已接管 ring_(旧流废弃)
     std::atomic<bool> xfEngaged_{false};  // 本曲交接已改走 crossfade(压制旧曲 end 事件)
     std::atomic<int64_t> xfStartIn_{0};   // 距混音开始还需消费的旧流帧数
-    int64_t xfFadeFrames_ = 0;            // 混音窗口帧数(xfM_ 保护;渲染线程消费用)
     int64_t xfConsumed_ = 0;              // 混音窗口已消费帧数(仅渲染线程)
-    std::atomic<int64_t> xfWritten_{0};   // xf 线程已写入 ring2_ 帧数
-    std::atomic<int64_t> xfTotal_{0};     // 新曲总帧数(fade 截断判定)
-    std::unique_ptr<IDecoder> xfDecoder_; // xf 线程持有;promote/abort 时交还主链
-    RingBuffer ring2_{4u * 1024u * 1024u}; // 新曲混入缓冲(4MB;背压自限,~10s@192k/24)
     std::thread xfThread_;
-    std::atomic<bool> xfThreadLive_{false};
     std::vector<uint8_t> xfTmpA_; // 渲染线程草稿(混音旧流字节/搬运 bounce;仅回调线程访问)
     std::vector<uint8_t> xfTmpB_; // 混音新流字节
     std::vector<float> xfTmpF_;   // 混音新流 F32
@@ -102,6 +115,7 @@ private:
     // 直接以渲染 buffer 兼作源与目的地会覆写尚未读取的源字节(样本 1 起全为垃圾——0.24.0
     // 实测"播放中切曲出电子音"根因);整型数据必须先读入本暂存,再转换到渲染 buffer。
     std::vector<uint8_t> renderTmp_;
+    std::vector<float> dspIntTmp_; // 整型直通模式下播放中启用 DSP 时的回调私有 F32 暂存
     // 倍速输出:读 ring → F32 → DSP → 线性插值(speed 变速变调)→ 按渲染格式打包。
     // 仅渲染回调线程调用。f32Render=false 时输出打包回整型渲染格式。
     void produceSpeeded(uint8_t *out, size_t outBytes, int channels, OutputFormat srcFmt, bool f32Render);
@@ -111,6 +125,9 @@ private:
     std::mutex stateM_; // 保护 info_/fmt_/decoder_/out_ 生命周期
     std::atomic<EngineMode> mode_{EngineMode::IDLE};
     TrackInfo info_{};
+    std::atomic<int> curSampleRate_{0};      // info_.sampleRate 无锁只读镜像
+    std::atomic<int64_t> curTotalFrames_{0}; // info_.totalFrames 无锁只读镜像
+    std::atomic<int> curChannels_{0};        // info_.channels 无锁只读镜像
     OutputFormat fmt_ = OutputFormat::S16LE;
     std::unique_ptr<IDecoder> decoder_;
     std::unique_ptr<AudioOutput> out_;
@@ -149,7 +166,10 @@ private:
     std::atomic<float> lastAlbumGain_{0.0f};
     std::atomic<float> lastAlbumPeak_{1.0f};
 
-    // 倍速线性插值重采样(仅渲染回调线程访问;变速变调,源时间轴计位)
+    // 倍速线性插值重采样(仅渲染回调线程访问;外部仅经 resResetGen_/resResetFrame_ 请求复位)
+    std::atomic<uint64_t> resResetGen_{0};
+    std::atomic<int64_t> resResetFrame_{0};
+    uint64_t resAppliedGen_ = 0;   // 渲染线程已应用的复位代次
     std::vector<float> resFifo_;   // 待插值输入帧(交错 F32,自 resBase_ 起连续)
     int64_t resBase_ = 0;          // resFifo_[0] 对应的源帧号
     int64_t resIdx_ = 0;           // 已消耗源帧数(= 插值游标整部)
