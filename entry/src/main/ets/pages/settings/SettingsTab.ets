@@ -638,3 +638,8 @@ export struct SettingsDest {
     })
   }
 }
+
+@Builder
+export function SettingsBuilder() {
+  SettingsDest()
+}

@@ -62,8 +62,8 @@ export class SettingsService {
     AppStorage.setOrCreate(name, value);
   }
 
-  async load(): Promise<void> {
-    if (this.loaded || !Db.get().ready()) {
+  async load(force: boolean = false): Promise<void> {
+    if ((this.loaded && !force) || !Db.get().ready()) {
       return;
     }
     const db = Db.get();

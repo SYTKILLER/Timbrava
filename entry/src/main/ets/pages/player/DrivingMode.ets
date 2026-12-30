@@ -63,15 +63,26 @@ export struct DrivingModeDest {
     }
   }
 
+  private disposed: boolean = false;
+
   // 锁横屏:车机屏/支架均为横置,竖屏下同样强制横置保证按钮可达(EQ 页同款模式)
   onReady(ctx: NavDestinationContext): void {
     this.pathStack = ctx.pathStack;
+    this.disposed = false;
     try {
       window.getLastWindow(this.getUIContext().getHostContext() as common.UIAbilityContext)
         .then((win: window.Window): void => {
+          if (this.disposed) {
+            win.setPreferredOrientation(window.Orientation.UNSPECIFIED).catch((): void => {
+            });
+            return;
+          }
           this.winRef = win;
           win.setPreferredOrientation(window.Orientation.LANDSCAPE).catch((): void => {
           });
+        })
+        .catch((e: Error): void => {
+          hilog.warn(DOMAIN, TAG, 'getLastWindow fail %{public}s', e.message);
         });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'lock landscape fail %{public}s', (e as Error).message);
@@ -79,6 +90,7 @@ export struct DrivingModeDest {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     // 离页还原跟随系统(不锁定竖屏,尊重系统自动旋转设置;EQ 页同款)
     if (this.winRef !== null) {
       this.winRef.setPreferredOrientation(window.Orientation.UNSPECIFIED).catch((): void => {

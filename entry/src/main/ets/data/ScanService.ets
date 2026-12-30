@@ -6,6 +6,7 @@ import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { relationalStore } from '@kit.ArkData';
 import { fileShare } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { Db } from './Db';
 import { LibraryStore } from './LibraryStore';
 import { Song, ScanProgress, RootFolder } from './Model';
@@ -207,7 +208,11 @@ export class ScanService {
       const blacklist = await Db.get().getBlacklist();
       const isBlocked = (p: string): boolean => {
         for (const b of blacklist) {
-          if (b.length > 0 && p.startsWith(b)) {
+          if (b.length === 0) {
+            continue;
+          }
+          const clean = b.endsWith('/') ? b.substring(0, b.length - 1) : b;
+          if (p === clean || p.startsWith(`${clean}/`)) {
             return true;
           }
         }
@@ -243,14 +248,21 @@ export class ScanService {
           }
           const mtime = st !== null ? Math.floor(st.mtime) : 0;
           const fsize = st !== null ? st.size : 0;
-          // 差分基准只看整轨行(cue_start_ms=0);CUE 分轨行 path 与音频相同但不作基准
-          const known = await Db.get().querySongs(
-            cand.name.toLowerCase().endsWith('.cue') ? 'path = ?' : 'path = ? AND cue_start_ms = 0',
-            [cand.path], '', 1, 0);
-          if (known.length === 1 && known[0].mtime === mtime && known[0].fileSize === fsize) {
-            // 未变化(内容 hash 已在库,零开销)
+          if (cand.name.toLowerCase().endsWith('.cue')) {
+            // CUE 双 stat 缓存(.cue 本身 + 关联音频文件均未变化且库内有分轨行才跳过重扫)
+            const hit = await this.isCueCacheFresh(cand.path, mtime, fsize);
+            if (!hit) {
+              await this.parseAndStore(cand, mtime, fsize);
+            }
           } else {
-            await this.parseAndStore(cand, mtime, fsize); // added/updated/deduped/relinked 计数在内部
+            // 差分基准只看整轨行(cue_start_ms=0);CUE 分轨行 path 与音频相同但不作基准
+            const known = await Db.get().querySongs('path = ? AND cue_start_ms = 0 AND cue_end_ms = -1',
+              [cand.path], '', 1, 0);
+            if (known.length === 1 && known[0].mtime === mtime && known[0].fileSize === fsize) {
+              // 未变化(内容 hash 已在库,零开销)
+            } else {
+              await this.parseAndStore(cand, mtime, fsize); // added/updated/deduped/relinked 计数在内部
+            }
           }
         } catch (e) {
           hilog.warn(DOMAIN, TAG, 'stat/parse fail %{public}s %{public}s', cand.path, (e as Error).message);
@@ -699,6 +711,7 @@ export class ScanService {
         hilog.info(DOMAIN, TAG, 'converge stageA pcm done=%{public}d failed=%{public}d', done, failed);
       }
       const hashPaths = await Db.get().getPathsNeedingHash(4000);
+      const prefetchQueue: string[] = [];
       if (hashPaths.length > 0) {
         hilog.info(DOMAIN, TAG, 'converge stageB hash start n=%{public}d', hashPaths.length);
         let done = 0;
@@ -708,9 +721,8 @@ export class ScanService {
           if (await this.convergePath(p, 'hash')) {
             done++;
             this.bumpHash();
-            // SHA-256 落定即静默预取联网歌词(0.15.0;LRCLIB 开关开启时)
             if (SettingsService.get().onlineLyrics) {
-              await this.prefetchLyricsForPath(p);
+              prefetchQueue.push(p);
             }
           } else {
             failed++;
@@ -718,6 +730,17 @@ export class ScanService {
         }
         hilog.info(DOMAIN, TAG, 'converge stageB hash done=%{public}d failed=%{public}d in %{public}dms',
           done, failed, Date.now() - started);
+      }
+      // 联网歌词预取与 SHA-256 哈希解耦:限速(800ms) + 429/503 退避 + 连续失败熔断
+      if (prefetchQueue.length > 0 && SettingsService.get().onlineLyrics) {
+        LrcLibClient.resetBackoff();
+        for (const p of prefetchQueue) {
+          if (!SettingsService.get().onlineLyrics || LrcLibClient.networkErrorCount() >= 5) {
+            break;
+          }
+          await this.waitScanQuiet();
+          await this.prefetchLyricsForPath(p);
+        }
       }
       // Stage C:碰撞审计(重算后 fp 变化,集合自然收敛;整文件 128 位再撞概率 ~2^-128 可忽略)
       for (;;) {
@@ -742,24 +765,34 @@ export class ScanService {
     }
   }
 
-  // 联网歌词静默预取(0.15.0):路径下全部行(整轨+CUE 分轨)缺缓存则 LRCLIB 拉取落缓存;
-  // 正在播放的曲目由 loadLyricsAsync 自行按需加载,此处只负责预热缓存。
+  // 联网歌词静默预取(0.15.0):路径下全部行(整轨+CUE 分轨)缺缓存则 LRCLIB 限速拉取落缓存
   private async prefetchLyricsForPath(p: string): Promise<void> {
     try {
       const rows = await Db.get().querySongs('path = ?', [p], '', 100, 0);
       for (const s of rows) {
+        if (!SettingsService.get().onlineLyrics || LrcLibClient.networkErrorCount() >= 5) {
+          return;
+        }
         const cached = await Db.get().getLyricsCache(s.id);
         if (cached.length > 0) {
           continue;
         }
-        if (s.displayTitle().length === 0 || s.displayArtist().length === 0) {
+        // 使用原始标签字段判空(displayArtist() 空时返回"未知艺人",会误查 LRCLIB)
+        if (s.title.trim().length === 0 || s.artist.trim().length === 0) {
           continue;
         }
-        const lrc = await LrcLibClient.fetch(s.displayArtist(), s.displayTitle(), s.displayAlbum(), s.durationMs);
+        if (LrcLibClient.isBackedOff()) {
+          return;
+        }
+        const lrc = await LrcLibClient.fetch(s.artist.trim(), s.title.trim(), s.album.trim(), s.durationMs);
         if (lrc.length > 0) {
           await Db.get().putLyricsCache(s.id, lrc);
           hilog.info(DOMAIN, TAG, 'lyrics prefetched song=%{public}d len=%{public}d', s.id, lrc.length);
         }
+        // 礼貌节流:每曲间隔 800ms 防触发 LRCLIB 429 限流
+        await new Promise<void>((r: () => void): void => {
+          setTimeout(r, 800);
+        });
       }
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'prefetchLyrics fail %{public}s %{public}s', p, (e as Error).message);
@@ -852,7 +885,8 @@ export class ScanService {
           'channels': s.channels, 'bitrate_kbps': s.bitrateKbps, 'codec': s.codec,
           'file_size': s.fileSize, 'mtime': s.mtime, 'art_path': s.artPath,
           'hash': '', 'fp': s.fp, 'pcm_md5': s.pcmMd5,
-          'rg_track_gain': s.rgTrackGain, 'rg_track_peak': s.rgTrackPeak
+          'rg_track_gain': s.rgTrackGain, 'rg_track_peak': s.rgTrackPeak,
+          'rg_album_gain': s.rgAlbumGain, 'rg_album_peak': s.rgAlbumPeak
         };
         await Db.get().updateSongFields(s.id, bucket);
         this.progress.updated++;
@@ -906,6 +940,84 @@ export class ScanService {
     }
   }
 
+  // CUE 文本解码:先识别 BOM(UTF-8/UTF-16LE/BE),再严格 UTF-8 → GB18030 → Shift-JIS → Latin1 兜底
+  private decodeCueBytes(bytes: Uint8Array): string {
+    if (bytes.length >= 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) {
+      return util.TextDecoder.create('utf-8').decodeToString(bytes.subarray(3));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+      return util.TextDecoder.create('utf-16le').decodeToString(bytes.subarray(2));
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+      return util.TextDecoder.create('utf-16be').decodeToString(bytes.subarray(2));
+    }
+    try {
+      return util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(bytes);
+    } catch (e) {
+      // 非 UTF-8(常见中文 GBK/GB18030 或日文 Shift-JIS CUE)
+    }
+    try {
+      return util.TextDecoder.create('gb18030', { fatal: true }).decodeToString(bytes);
+    } catch (e2) {
+    }
+    try {
+      return util.TextDecoder.create('shift_jis').decodeToString(bytes);
+    } catch (e3) {
+    }
+    return this.abToString(bytes);
+  }
+
+  // 校验 CUE FILE 相对路径安全性:禁止 ../ 穿越、绝对路径、NUL 字符或盘符
+  private safeCueRelativePath(raw: string): string {
+    const norm = raw.trim().split('\\').join('/');
+    if (norm.length === 0 || norm.indexOf('\0') >= 0 || norm.startsWith('/') || norm.indexOf(':') >= 0) {
+      return '';
+    }
+    const segs = norm.split('/').filter((s: string): boolean => s.length > 0 && s !== '.');
+    if (segs.length === 0) {
+      return '';
+    }
+    for (const seg of segs) {
+      if (seg === '..') {
+        return '';
+      }
+    }
+    return segs.join('/');
+  }
+
+  private cueCacheKey(cuePath: string): string {
+    const enc = new util.TextEncoder();
+    const bytes = enc.encodeInto(cuePath);
+    return `cueCache_${fnv1a(bytes).toString(16)}`;
+  }
+
+  private async isCueCacheFresh(cuePath: string, cueMtime: number, cueSize: number): Promise<boolean> {
+    const cached = await Db.get().getSetting(this.cueCacheKey(cuePath), '');
+    if (cached.length === 0) {
+      return false;
+    }
+    const parts = cached.split('\u0001');
+    if (parts.length < 5) {
+      return false;
+    }
+    if (Number(parts[0]) !== cueMtime || Number(parts[1]) !== cueSize) {
+      return false;
+    }
+    const cachedAMtime = Number(parts[2]);
+    const cachedASize = Number(parts[3]);
+    const audioKey = parts[4];
+    try {
+      const ast = await fs.stat(openTargetOf(audioKey));
+      if (Math.floor(ast.mtime) !== cachedAMtime || ast.size !== cachedASize) {
+        return false;
+      }
+    } catch (e) {
+      return false;
+    }
+    const rows = await Db.get().querySongs('path = ?', [audioKey], '', 1, 0);
+    return rows.length > 0;
+  }
+
   // CUE 分轨:cue 同目录音频文件 → 每轨一条记录(同 path 多行,cue_start_ms/cue_end_ms 裁剪)
   private async parseCueFile(cand: FileCandidate, fsize: number, mtime: number): Promise<boolean> {
     try {
@@ -919,7 +1031,7 @@ export class ScanService {
           const n = fs.readSync(cueFd, buf, { offset: off, length: len });
           return new Uint8Array(buf, 0, n);
         };
-        const text = this.abToString(readCue(0, Math.min(fsize, 512 * 1024)));
+        const text = this.decodeCueBytes(readCue(0, Math.min(fsize, 512 * 1024)));
         if (!looksLikeCue(text)) {
           return false;
         }
@@ -927,9 +1039,25 @@ export class ScanService {
         if (!sheet.valid()) {
           return false;
         }
+        const safeRel = this.safeCueRelativePath(sheet.audioFile);
+        if (safeRel.length === 0) {
+          hilog.warn(DOMAIN, TAG, 'cue rejected unsafe audioFile %{public}s', sheet.audioFile);
+          return false;
+        }
         const dir = cand.path.substring(0, cand.path.lastIndexOf('/') + 1);
-        const audioKey = `${dir}${sheet.audioFile.split('\\').join('/')}`;
+        const audioKey = `${dir}${safeRel}`;
         const audioPath = openTargetOf(audioKey); // CUE 同目录音频:库键保前缀,fs 打开剥前缀
+        // 先读取关联音频文件真实 stat(mtime/file_size 以音频本体为准,而非 .cue 文本文件)
+        let aSize = 0;
+        let aMtime = 0;
+        try {
+          const ast = await fs.stat(audioPath);
+          aSize = ast.size;
+          aMtime = Math.floor(ast.mtime);
+        } catch (e) {
+          aSize = 0;
+          aMtime = 0;
+        }
         // 音频头解析(时长/编码/位深/封面)
         let audioDurMs = 0;
         let audioArt = '';
@@ -938,15 +1066,15 @@ export class ScanService {
         let bd = 0;
         let audioFp = ''; // 音频文件操作身份(全部分轨共用)
         let audioPcm = ''; // 音频内容身份(仅 FLAC)
-        // fp 复用:同 path 任一行(整轨行被分轨取代后不存在,必须查分轨行;未变文件免二次求值)
+        // fp 复用:比对音频文件真实 mtime/fileSize(修复用 .cue stat 比对致音频替换后误复用旧 fp)
         const fpRow = await Db.get().querySongs("path = ? AND fp != ''", [audioKey], 'date_added DESC', 1, 0);
-        if (fpRow.length > 0 && fpRow[0].mtime === mtime && fpRow[0].fileSize === fsize) {
+        if (fpRow.length > 0 && aSize > 0 && fpRow[0].mtime === aMtime && fpRow[0].fileSize === aSize) {
           audioFp = fpRow[0].fp;
           audioPcm = fpRow[0].pcmMd5;
         }
         // 整轨行 = cue_start=0 且 cue_end=-1(排除 CueA 这类 start=0 的分轨行,否则末轨时长算错)
         const known = await Db.get().querySongs('path = ? AND cue_start_ms = 0 AND cue_end_ms = -1',
-          [audioKey], '', 1, 0);;
+          [audioKey], '', 1, 0);
         if (known.length > 0) {
           audioDurMs = known[0].durationMs;
           audioArt = known[0].artPath;
@@ -965,11 +1093,14 @@ export class ScanService {
               const n = fs.readSync(aFd, buf, { offset: off, length: len });
               return new Uint8Array(buf, 0, n);
             };
-            let aSize = 0;
-            try {
-              aSize = fs.statSync(audioPath).size;
-            } catch (e) {
-              aSize = 0;
+            if (aSize === 0) {
+              try {
+                const ast2 = fs.statSync(aFd);
+                aSize = ast2.size;
+                aMtime = Math.floor(ast2.mtime);
+              } catch (e) {
+                aSize = 0;
+              }
             }
             const meta = parseAudioMeta(sheet.audioFile, aSize, readAudio, readAudio);
             codec = meta.codec;
@@ -984,7 +1115,7 @@ export class ScanService {
               audioPcm = meta.pcmMd5;
             }
             if (meta.coverData !== null && meta.coverData.length > 0) {
-              audioArt = await this.saveCover(meta.coverData, meta.coverMime, aSize, mtime);
+              audioArt = await this.saveCover(meta.coverData, meta.coverMime, aSize, aMtime > 0 ? aMtime : mtime);
             }
           } catch (e) {
             hilog.warn(DOMAIN, TAG, 'cue audio probe fail %{public}s', (e as Error).message);
@@ -1006,13 +1137,15 @@ export class ScanService {
           hilog.info(DOMAIN, TAG, 'cue replaces fulltrack row %{public}s', audioKey);
         }
         let added = 0;
+        const effectiveSize = aSize > 0 ? aSize : fsize;
+        const effectiveMtime = aMtime > 0 ? aMtime : mtime;
         for (const t of sheet.tracks) {
           const song = new Song();
           song.fp = audioFp;
           song.pcmMd5 = audioPcm;
           song.path = audioKey;
-          song.fileSize = fsize;
-          song.mtime = mtime;
+          song.fileSize = effectiveSize;
+          song.mtime = effectiveMtime;
           song.title = t.title.length > 0 ? t.title : `${sheet.albumTitle} Track ${t.index}`;
           song.artist = t.performer.length > 0 ? t.performer : sheet.albumPerformer;
           song.album = sheet.albumTitle;
@@ -1036,7 +1169,7 @@ export class ScanService {
             }
           }
           if (dup.length > 0) {
-            if (dup[0].mtime === mtime && dup[0].fileSize === fsize && dup[0].title === song.title &&
+            if (dup[0].mtime === effectiveMtime && dup[0].fileSize === effectiveSize && dup[0].title === song.title &&
               dup[0].durationMs === song.durationMs && dup[0].cueEndMs === song.cueEndMs) {
               continue;
             }
@@ -1044,6 +1177,7 @@ export class ScanService {
             const bucket: relationalStore.ValuesBucket = {
               'title': song.title, 'artist': song.artist, 'album': song.album, 'album_artist': song.albumArtist,
               'track_no': song.trackNo, 'duration_ms': song.durationMs, 'mtime': song.mtime,
+              'file_size': song.fileSize, 'sample_rate': song.sampleRate, 'bit_depth': song.bitDepth, 'codec': song.codec,
               'cue_start_ms': song.cueStartMs, 'cue_end_ms': song.cueEndMs, 'art_path': song.artPath,
               'hash': '', 'fp': audioFp, 'pcm_md5': audioPcm
             };
@@ -1064,7 +1198,7 @@ export class ScanService {
                 }
                 // 移动认领:fp 同 ⇒ 同内容,旧 hash 保留
                 await Db.get().updateSongFields(ident[0].id,
-                  { 'path': audioKey, 'mtime': mtime, 'file_size': fsize, 'pcm_md5': audioPcm });
+                  { 'path': audioKey, 'mtime': effectiveMtime, 'file_size': effectiveSize, 'pcm_md5': audioPcm });
                 this.progress.relinked++;
                 added++;
                 hilog.info(DOMAIN, TAG, 'cue relink song=%{public}d track=%{public}d -> %{public}s',
@@ -1077,7 +1211,7 @@ export class ScanService {
               const ident2 = await Db.get().querySongs('pcm_md5 = ? AND cue_start_ms = ?', [audioPcm, t.startMs], '', 1, 0);
               if (ident2.length > 0 && !(await this.fileAlive(ident2[0].path))) {
                 await Db.get().updateSongFields(ident2[0].id,
-                  { 'path': audioKey, 'fp': audioFp, 'pcm_md5': audioPcm, 'hash': '', 'mtime': mtime, 'file_size': fsize });
+                  { 'path': audioKey, 'fp': audioFp, 'pcm_md5': audioPcm, 'hash': '', 'mtime': effectiveMtime, 'file_size': effectiveSize });
                 this.progress.relinked++;
                 added++;
                 hilog.info(DOMAIN, TAG, 'cue relink(pcm) song=%{public}d track=%{public}d -> %{public}s',
@@ -1098,6 +1232,11 @@ export class ScanService {
             await Db.get().removeSongCompletely(r.id);
             hilog.info(DOMAIN, TAG, 'cue stale row removed %{public}s start=%{public}d', audioPath, r.cueStartMs);
           }
+        }
+        // 写入双 stat 缓存(.cue + 音频),后续重扫未变化时直接跳过解析
+        if (aSize > 0) {
+          await Db.get().setSetting(this.cueCacheKey(cand.path),
+            `${mtime}\u0001${fsize}\u0001${aMtime}\u0001${aSize}\u0001${audioKey}`);
         }
         hilog.info(DOMAIN, TAG, 'cue stored %{public}s tracks=%{public}d added=%{public}d',
           cand.name, sheet.tracks.length, added);
@@ -1143,18 +1282,36 @@ export class ScanService {
     const name = `${h1.toString(16)}_${(fsize % 100000)}_${(mtime % 100000)}.${ext}`;
     const path = `${dir}/${name}`;
     try {
-      if (fs.accessSync(path)) {
-        return path;
+      if (fs.accessSync(path) && fs.statSync(path).size > 0) {
+        return `file://${path}`;
       }
-      const f = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      // subarray 共享底层 buffer,先拷贝成独立 ArrayBuffer 再写
+    } catch (e) {
+      // 不存在或 stat 失败则重建
+    }
+    const tmp = `${path}.tmp_${Date.now()}`;
+    let f: fs.File | null = null;
+    try {
+      f = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       const standalone: ArrayBuffer = data.slice().buffer as ArrayBuffer;
       fs.writeSync(f.fd, standalone);
       fs.closeSync(f);
+      f = null;
+      fs.renameSync(tmp, path);
       return `file://${path}`; // Image 组件需要 file:// URI;AVSession mediaImage 同样兼容
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'saveCover fail %{public}s', (e as Error).message);
+      try {
+        fs.unlinkSync(tmp);
+      } catch (e2) {
+      }
       return '';
+    } finally {
+      if (f !== null) {
+        try {
+          fs.closeSync(f);
+        } catch (e3) {
+        }
+      }
     }
   }
 

@@ -120,9 +120,10 @@ export struct SearchDest {
       this.searched = false;
       return;
     }
+    const esc = `%${Db.escapeLike(trimmed)}%`;
     Db.get().querySongs(
-      'title LIKE ? OR artist LIKE ? OR album LIKE ?',
-      [`%${trimmed}%`, `%${trimmed}%`, `%${trimmed}%`],
+      "title LIKE ? ESCAPE '\\' OR artist LIKE ? ESCAPE '\\' OR album LIKE ? ESCAPE '\\'",
+      [esc, esc, esc],
       'title COLLATE NOCASE', 300, 0).then((songs: Song[]): void => {
       if (gen !== this.lastGen) {
         return; // 过期响应丢弃(代次)

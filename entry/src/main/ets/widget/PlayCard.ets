@@ -11,11 +11,21 @@ struct PlayCard {
   @LocalStorageProp('playing') playing: boolean = false;
   @LocalStorageProp('hasSong') hasSong: boolean = false;
 
+  // 播控按钮走 call 后台拉起 EntryAbility.callee,不强拉主应用到前台
   private sendCmd(cmd: string): void {
+    postCardAction(this, {
+      'action': 'call',
+      'abilityName': 'EntryAbility',
+      'params': { 'method': 'cardCmd', 'cardCmd': cmd } as Record<string, Object>
+    });
+  }
+
+  // 点击曲目信息区走 router 打开主应用
+  private openApp(): void {
     postCardAction(this, {
       'action': 'router',
       'abilityName': 'EntryAbility',
-      'params': { 'cardCmd': cmd } as Record<string, Object>
+      'params': {} as Record<string, Object>
     });
   }
 
@@ -50,6 +60,9 @@ struct PlayCard {
         .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
+      .onClick(() => {
+        this.openApp();
+      })
 
       Row({ space: 28 }) {
         SymbolGlyph($r('sys.symbol.backward_end_fill'))

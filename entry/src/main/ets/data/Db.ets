@@ -121,12 +121,17 @@ export class ArtistAgg {
 export class Db {
   private static instance: Db | null = null;
   private store: relationalStore.RdbStore | null = null;
+  private txChain: Promise<void> = Promise.resolve();
 
   static get(): Db {
     if (Db.instance === null) {
       Db.instance = new Db();
     }
     return Db.instance;
+  }
+
+  static escapeLike(s: string): string {
+    return s.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
   }
 
   async init(context: common.Context): Promise<void> {
@@ -148,6 +153,12 @@ export class Db {
       await this.migrateSongsHash();
       await this.migrateSongsFp();
       await this.migrateDateAddedBackfill();
+      // 清理历史上因重名歌单恢复写下的 playlist_id <= 0 孤儿脏行
+      try {
+        await this.store.executeSql('DELETE FROM playlist_songs WHERE playlist_id <= 0');
+      } catch (ce) {
+        hilog.warn(DOMAIN, TAG, 'clean invalid playlist_songs fail %{public}s', (ce as Error).message);
+      }
       hilog.info(DOMAIN, TAG, 'init ok, tables=%{public}d', SQL_CREATE.length);
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'init fail %{public}s', (e as Error).message);
@@ -269,13 +280,9 @@ export class Db {
       return;
     }
     try {
-      const rs = await st.querySql(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'");
-      let ddl = '';
-      if (rs.goToFirstRow()) {
-        ddl = rs.getString(0);
-      }
-      rs.close();
+      const ddl = await this.withResultSet(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'", [],
+        (rs: relationalStore.ResultSet): string => rs.goToFirstRow() ? rs.getString(0) : '');
       if (ddl.length > 0 && ddl.indexOf('hash') < 0) {
         await st.executeSql("ALTER TABLE songs ADD COLUMN hash TEXT NOT NULL DEFAULT ''");
         hilog.info(DOMAIN, TAG, 'songs hash column added');
@@ -300,13 +307,9 @@ export class Db {
       return;
     }
     try {
-      const rs = await st.querySql(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'");
-      let ddl = '';
-      if (rs.goToFirstRow()) {
-        ddl = rs.getString(0);
-      }
-      rs.close();
+      const ddl = await this.withResultSet(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='songs'", [],
+        (rs: relationalStore.ResultSet): string => rs.goToFirstRow() ? rs.getString(0) : '');
       if (ddl.length > 0 && ddl.indexOf('pcm_md5') < 0) {
         await st.executeSql("ALTER TABLE songs ADD COLUMN fp TEXT NOT NULL DEFAULT ''");
         await st.executeSql("ALTER TABLE songs ADD COLUMN pcm_md5 TEXT NOT NULL DEFAULT ''");
@@ -324,25 +327,67 @@ export class Db {
     return this.store;
   }
 
-  private storeOrThrow(): relationalStore.RdbStore {
+  storeOrThrow(): relationalStore.RdbStore {
     if (this.store === null) {
       throw new Error('Db not initialized');
     }
     return this.store;
   }
 
+  // 统一安全游标封装:无论回调是否抛异常均确保 ResultSet.close(),杜绝游标泄漏
+  async withResultSet<T>(sql: string, args: Array<relationalStore.ValueType>,
+    fn: (rs: relationalStore.ResultSet) => T): Promise<T> {
+    const st = this.storeOrThrow();
+    const rs = args.length > 0 ? await st.querySql(sql, args) : await st.querySql(sql);
+    try {
+      return fn(rs);
+    } finally {
+      rs.close();
+    }
+  }
+
+  // 串行化数据库事务:单连接上排队执行,避免异步并发事务交错或嵌套;异常必回滚并上抛
+  async runInTransaction<T>(fn: (st: relationalStore.RdbStore) => Promise<T>): Promise<T> {
+    const st = this.storeOrThrow();
+    let releaseLock: () => void = () => {};
+    const prev = this.txChain;
+    this.txChain = new Promise<void>((resolve: () => void): void => {
+      releaseLock = resolve;
+    });
+    await prev;
+    let inTx = false;
+    try {
+      st.beginTransaction();
+      inTx = true;
+      const result = await fn(st);
+      st.commit();
+      inTx = false;
+      return result;
+    } catch (e) {
+      if (inTx) {
+        try {
+          st.rollBack();
+        } catch (re) {
+          hilog.warn(DOMAIN, TAG, 'tx rollback fail %{public}s', (re as Error).message);
+        }
+      }
+      throw e as Error;
+    } finally {
+      releaseLock();
+    }
+  }
+
   // ============ app_settings KV ============
 
   async getSetting(key: string, defVal: string): Promise<string> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT value FROM app_settings WHERE key = ?', [key]);
-      let out = defVal;
-      if (rs.goToFirstRow()) {
-        out = rs.getString(rs.getColumnIndex('value'));
-      }
-      rs.close();
-      return out;
+      return await this.withResultSet('SELECT value FROM app_settings WHERE key = ?', [key],
+        (rs: relationalStore.ResultSet): string => {
+          if (rs.goToFirstRow()) {
+            return rs.getString(rs.getColumnIndex('value'));
+          }
+          return defVal;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'getSetting %{public}s fail %{public}s', key, (e as Error).message);
       return defVal;
@@ -366,11 +411,14 @@ export class Db {
     'cue_start_ms, cue_end_ms, art_path, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, ' +
     'date_added';
 
-  private static rowToSong(rs: relationalStore.ResultSet): Song {
+  static rowToSong(rs: relationalStore.ResultSet): Song {
     const o: Record<string, Object | null> = {};
     const cols = Db.SONG_COLS.split(', ');
     for (const c of cols) {
       const idx = rs.getColumnIndex(c);
+      if (idx < 0) {
+        continue;
+      }
       const type = rs.getColumnTypeSync(idx);
       if (type === relationalStore.ColumnType.TEXT) {
         o[c] = rs.getString(idx);
@@ -443,74 +491,78 @@ export class Db {
   }
 
   async getSongsByPathPrefix(prefix: string): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT path FROM songs WHERE path LIKE ?', [`${prefix}%`]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    const clean = prefix.endsWith('/') ? prefix.substring(0, prefix.length - 1) : prefix;
+    const dirLike = `${Db.escapeLike(clean)}/%`;
+    return this.withResultSet(
+      "SELECT path FROM songs WHERE path = ? OR path LIKE ? ESCAPE '\\'",
+      [prefix, dirLike],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   // 身份收敛查询(0.13.0,convergeIdentities 用):均按物理文件去重
   async getPathsNeedingFp(limit: number): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql("SELECT DISTINCT path FROM songs WHERE fp = '' LIMIT ?", [limit]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet("SELECT DISTINCT path FROM songs WHERE fp = '' LIMIT ?", [limit],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   async getPathsNeedingPcmMd5(limit: number): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql("SELECT DISTINCT path FROM songs WHERE pcm_md5 = '' AND codec = 'flac' LIMIT ?", [limit]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet("SELECT DISTINCT path FROM songs WHERE pcm_md5 = '' AND codec = 'flac' LIMIT ?", [limit],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   async getPathsNeedingHash(limit: number): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql("SELECT DISTINCT path FROM songs WHERE hash = '' LIMIT ?", [limit]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet("SELECT DISTINCT path FROM songs WHERE hash = '' LIMIT ?", [limit],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   // fp 碰撞审计(Stage C):同 fp 的全部物理文件路径
   async getPathsByFp(fp: string): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT DISTINCT path FROM songs WHERE fp = ?', [fp]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet('SELECT DISTINCT path FROM songs WHERE fp = ?', [fp],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   // fp 碰撞候选(Stage C 检测):采样指纹相同但权威 hash 不同的 fp
   async getCollidingFps(limit: number): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql(
-      "SELECT fp FROM songs WHERE fp != '' AND hash != '' GROUP BY fp " +
-      'HAVING COUNT(DISTINCT hash) > 1 LIMIT ?', [limit]);
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet(
+      "SELECT fp FROM songs WHERE fp != '' AND hash != '' GROUP BY fp HAVING COUNT(DISTINCT hash) > 1 LIMIT ?",
+      [limit],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   // hash 回填写回:同物理文件所有行(整轨+CUE 分轨)统一身份
@@ -529,9 +581,7 @@ export class Db {
     await st.executeSql('UPDATE songs SET pcm_md5 = ? WHERE path = ?', [md5, path]);
   }
 
-  // 从库完全移除单曲(songs + favorites;播放记录/队列行保留为孤儿,查询侧已判空)
-  async removeSongCompletely(songId: number): Promise<void> {
-    const st = this.storeOrThrow();
+  private async removeSongCompletelyCore(st: relationalStore.RdbStore, songId: number): Promise<void> {
     const pred = new relationalStore.RdbPredicates('songs');
     pred.equalTo('id', songId);
     await st.delete(pred);
@@ -540,29 +590,36 @@ export class Db {
     await st.delete(pred2);
   }
 
-  async deleteSongsByPaths(paths: string[]): Promise<void> {
-    const st = this.storeOrThrow();
-    for (const p of paths) {
-      const pred = new relationalStore.RdbPredicates('songs');
-      pred.equalTo('path', p);
-      await st.delete(pred);
-    }
+  // 从库完全移除单曲(songs + favorites;事务保护)
+  async removeSongCompletely(songId: number): Promise<void> {
+    await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+      await this.removeSongCompletelyCore(st, songId);
+    });
   }
 
-  // 内容身份合并(0.12.0):src 的全部关系迁给 dst(id 保留 dst),src songs 行删除。
-  // favorites/lyrics_cache 主键冲突时保 dst 已有;play_count 计数累加;queue_items 瞬态直接删。
-  async mergeSongs(srcId: number, dstId: number): Promise<void> {
+  async deleteSongsByPaths(paths: string[]): Promise<void> {
+    if (paths.length === 0) {
+      return;
+    }
+    await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+      for (const p of paths) {
+        const pred = new relationalStore.RdbPredicates('songs');
+        pred.equalTo('path', p);
+        await st.delete(pred);
+      }
+    });
+  }
+
+  // 事务内核心合并逻辑(异常直接上抛,由外层事务回滚,绝不静默吞错)
+  private async mergeSongsCore(st: relationalStore.RdbStore, srcId: number, dstId: number): Promise<void> {
     if (srcId === dstId) {
       return;
     }
-    const st = this.storeOrThrow();
-    try {
-      // favorites:dst 已有则丢弃 src 行,否则改挂
-      const fav = await st.querySql('SELECT song_id FROM favorites WHERE song_id IN (?, ?)', [srcId, dstId]);
-      let favSrc = false;
-      let favDst = false;
-      if (fav.goToFirstRow()) {
-        do {
+    let favSrc = false;
+    let favDst = false;
+    await this.withResultSet('SELECT song_id FROM favorites WHERE song_id IN (?, ?)', [srcId, dstId],
+      (fav: relationalStore.ResultSet): void => {
+        while (fav.goToNextRow()) {
           const sid = fav.getLong(fav.getColumnIndex('song_id'));
           if (sid === srcId) {
             favSrc = true;
@@ -570,63 +627,62 @@ export class Db {
           if (sid === dstId) {
             favDst = true;
           }
-        } while (fav.goToNextRow());
-      }
-      fav.close();
-      if (favSrc) {
-        if (favDst) {
-          await st.executeSql('DELETE FROM favorites WHERE song_id = ?', [srcId]);
-        } else {
-          await st.executeSql('UPDATE favorites SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
         }
+      });
+    if (favSrc) {
+      if (favDst) {
+        await st.executeSql('DELETE FROM favorites WHERE song_id = ?', [srcId]);
+      } else {
+        await st.executeSql('UPDATE favorites SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
       }
-      // history:全量改挂
-      await st.executeSql('UPDATE history SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
-      // play_count:计数累加,last_played 取较大
-      const pc = await st.querySql('SELECT song_id, count, total_ms, last_played FROM play_count WHERE song_id IN (?, ?)',
-        [srcId, dstId]);
-      const rows: number[][] = [];
-      while (pc.goToNextRow()) {
-        rows.push([pc.getLong(pc.getColumnIndex('song_id')), pc.getLong(pc.getColumnIndex('count')),
-          pc.getLong(pc.getColumnIndex('total_ms')), pc.getLong(pc.getColumnIndex('last_played'))]);
-      }
-      pc.close();
-      const srcPc = rows.find((r: number[]): boolean => r[0] === srcId);
-      const dstPc = rows.find((r: number[]): boolean => r[0] === dstId);
-      if (srcPc !== undefined) {
-        if (dstPc !== undefined) {
-          await st.executeSql('UPDATE play_count SET count = ?, total_ms = ?, last_played = ? WHERE song_id = ?',
-            [dstPc[1] + srcPc[1], dstPc[2] + srcPc[2], Math.max(dstPc[3], srcPc[3]), dstId]);
-          await st.executeSql('DELETE FROM play_count WHERE song_id = ?', [srcId]);
-        } else {
-          await st.executeSql('UPDATE play_count SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
+    }
+    await st.executeSql('UPDATE history SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
+    const rows = await this.withResultSet(
+      'SELECT song_id, count, total_ms, last_played FROM play_count WHERE song_id IN (?, ?)', [srcId, dstId],
+      (pc: relationalStore.ResultSet): number[][] => {
+        const list: number[][] = [];
+        while (pc.goToNextRow()) {
+          list.push([pc.getLong(pc.getColumnIndex('song_id')), pc.getLong(pc.getColumnIndex('count')),
+            pc.getLong(pc.getColumnIndex('total_ms')), pc.getLong(pc.getColumnIndex('last_played'))]);
         }
+        return list;
+      });
+    const srcPc = rows.find((r: number[]): boolean => r[0] === srcId);
+    const dstPc = rows.find((r: number[]): boolean => r[0] === dstId);
+    if (srcPc !== undefined) {
+      if (dstPc !== undefined) {
+        await st.executeSql('UPDATE play_count SET count = ?, total_ms = ?, last_played = ? WHERE song_id = ?',
+          [dstPc[1] + srcPc[1], dstPc[2] + srcPc[2], Math.max(dstPc[3], srcPc[3]), dstId]);
+        await st.executeSql('DELETE FROM play_count WHERE song_id = ?', [srcId]);
+      } else {
+        await st.executeSql('UPDATE play_count SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
       }
-      // playlist_songs:逐 playlist 判重——dst 已在则删 src 行,否则改挂
-      const ps = await st.querySql('SELECT playlist_id, position FROM playlist_songs WHERE song_id = ?', [srcId]);
-      const psRows: number[][] = [];
-      while (ps.goToNextRow()) {
-        psRows.push([ps.getLong(ps.getColumnIndex('playlist_id')), ps.getLong(ps.getColumnIndex('position'))]);
-      }
-      ps.close();
-      for (const r of psRows) {
-        const dup = await st.querySql('SELECT 1 FROM playlist_songs WHERE playlist_id = ? AND song_id = ? LIMIT 1',
-          [r[0], dstId]);
-        const hasDup = dup.goToFirstRow();
-        dup.close();
-        if (hasDup) {
-          await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ? AND song_id = ?', [r[0], srcId]);
-        } else {
-          await st.executeSql('UPDATE playlist_songs SET song_id = ? WHERE playlist_id = ? AND song_id = ?',
-            [dstId, r[0], srcId]);
+    }
+    const psRows = await this.withResultSet(
+      'SELECT playlist_id, position FROM playlist_songs WHERE song_id = ?', [srcId],
+      (ps: relationalStore.ResultSet): number[][] => {
+        const list: number[][] = [];
+        while (ps.goToNextRow()) {
+          list.push([ps.getLong(ps.getColumnIndex('playlist_id')), ps.getLong(ps.getColumnIndex('position'))]);
         }
+        return list;
+      });
+    for (const r of psRows) {
+      const hasDup = await this.withResultSet(
+        'SELECT 1 FROM playlist_songs WHERE playlist_id = ? AND song_id = ? LIMIT 1', [r[0], dstId],
+        (dup: relationalStore.ResultSet): boolean => dup.goToFirstRow());
+      if (hasDup) {
+        await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ? AND song_id = ?', [r[0], srcId]);
+      } else {
+        await st.executeSql('UPDATE playlist_songs SET song_id = ? WHERE playlist_id = ? AND song_id = ?',
+          [dstId, r[0], srcId]);
       }
-      // lyrics_cache:dst 缺则改挂,已有则删 src
-      const lc = await st.querySql('SELECT song_id FROM lyrics_cache WHERE song_id IN (?, ?)', [srcId, dstId]);
-      let lcSrc = false;
-      let lcDst = false;
-      if (lc.goToFirstRow()) {
-        do {
+    }
+    let lcSrc = false;
+    let lcDst = false;
+    await this.withResultSet('SELECT song_id FROM lyrics_cache WHERE song_id IN (?, ?)', [srcId, dstId],
+      (lc: relationalStore.ResultSet): void => {
+        while (lc.goToNextRow()) {
           const sid = lc.getLong(lc.getColumnIndex('song_id'));
           if (sid === srcId) {
             lcSrc = true;
@@ -634,126 +690,141 @@ export class Db {
           if (sid === dstId) {
             lcDst = true;
           }
-        } while (lc.goToNextRow());
-      }
-      lc.close();
-      if (lcSrc) {
-        if (lcDst) {
-          await st.executeSql('DELETE FROM lyrics_cache WHERE song_id = ?', [srcId]);
-        } else {
-          await st.executeSql('UPDATE lyrics_cache SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
         }
+      });
+    if (lcSrc) {
+      if (lcDst) {
+        await st.executeSql('DELETE FROM lyrics_cache WHERE song_id = ?', [srcId]);
+      } else {
+        await st.executeSql('UPDATE lyrics_cache SET song_id = ? WHERE song_id = ?', [dstId, srcId]);
       }
-      // queue_items:瞬态,不合并
-      await st.executeSql('DELETE FROM queue_items WHERE song_id = ?', [srcId]);
-      hilog.info(DOMAIN, TAG, 'songs merged src=%{public}d dst=%{public}d', srcId, dstId);
-    } catch (e) {
-      hilog.warn(DOMAIN, TAG, 'mergeSongs fail %{public}s', (e as Error).message);
     }
+    await st.executeSql('DELETE FROM queue_items WHERE song_id = ?', [srcId]);
+    hilog.info(DOMAIN, TAG, 'songs merged src=%{public}d dst=%{public}d', srcId, dstId);
   }
 
-  // 内容身份感知的路径退役(0.12.0,rescan 清理段用):
-  // 路径失联的行,若库内存在同 (hash, cueStartMs) 且不在本轮退役集的幸存行 → 关系并给幸存者再删行;
-  // 否则按旧语义删除(songs + favorites,其余留孤儿)。返回退役行数。
-  async retireSongsByPaths(paths: string[]): Promise<number> {
-    const st = this.storeOrThrow();
-    let retired = 0;
-    // 两阶段:先收集全部待退役行,幸存者检索排除本轮退役集(防"两份都失联"时关系并进同批被删的行)
-    const victims: Song[] = [];
-    for (const p of paths) {
-      const rows = await this.querySongs('path = ?', [p], '', 1000, 0);
-      for (const r of rows) {
-        victims.push(r);
-      }
+  // 内容身份合并(0.12.0):事务保护,异常回滚并上抛
+  async mergeSongs(srcId: number, dstId: number): Promise<void> {
+    if (srcId === dstId) {
+      return;
     }
-    if (victims.length === 0) {
+    await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+      await this.mergeSongsCore(st, srcId, dstId);
+    });
+  }
+
+  // 内容身份感知的路径退役(0.12.0,rescan 清理段用):整批事务原子提交,合并失败则整批回滚不误删
+  async retireSongsByPaths(paths: string[]): Promise<number> {
+    if (paths.length === 0) {
       return 0;
     }
-    const victimIds = new Set<number>();
-    for (const v of victims) {
-      victimIds.add(v.id);
-    }
-    for (const v of victims) {
-      let survivorId = 0;
-      // 幸存者:操作身份 (fp, cueStart) 优先;fp 未回填的 0.12.0 行回退权威 hash
-      if (v.fp.length > 0) {
-        const cands = await this.querySongs('fp = ? AND cue_start_ms = ? AND id != ?',
-          [v.fp, v.cueStartMs, v.id], 'date_added DESC', 1, 0);
-        if (cands.length > 0 && !victimIds.has(cands[0].id)) {
-          survivorId = cands[0].id;
+    return this.runInTransaction(async (st: relationalStore.RdbStore): Promise<number> => {
+      let retired = 0;
+      const victims: Song[] = [];
+      for (const p of paths) {
+        const rows = await this.querySongs('path = ?', [p], '', 1000, 0);
+        for (const r of rows) {
+          victims.push(r);
         }
       }
-      if (survivorId === 0 && v.hash.length > 0) {
-        const cands = await this.querySongs('hash = ? AND cue_start_ms = ? AND id != ?',
-          [v.hash, v.cueStartMs, v.id], 'date_added DESC', 1, 0);
-        if (cands.length > 0 && !victimIds.has(cands[0].id)) {
-          survivorId = cands[0].id;
+      if (victims.length === 0) {
+        return 0;
+      }
+      const victimIds = new Set<number>();
+      for (const v of victims) {
+        victimIds.add(v.id);
+      }
+      for (const v of victims) {
+        let survivorId = 0;
+        if (v.fp.length > 0) {
+          const cands = await this.querySongs('fp = ? AND cue_start_ms = ? AND id != ?',
+            [v.fp, v.cueStartMs, v.id], 'date_added DESC', 1, 0);
+          if (cands.length > 0 && !victimIds.has(cands[0].id)) {
+            survivorId = cands[0].id;
+          }
         }
+        if (survivorId === 0 && v.hash.length > 0) {
+          const cands = await this.querySongs('hash = ? AND cue_start_ms = ? AND id != ?',
+            [v.hash, v.cueStartMs, v.id], 'date_added DESC', 1, 0);
+          if (cands.length > 0 && !victimIds.has(cands[0].id)) {
+            survivorId = cands[0].id;
+          }
+        }
+        if (survivorId > 0) {
+          await this.mergeSongsCore(st, v.id, survivorId);
+          const pred = new relationalStore.RdbPredicates('songs');
+          pred.equalTo('id', v.id);
+          await st.delete(pred);
+          hilog.info(DOMAIN, TAG, 'retired path=%{public}s id=%{public}d -> merged into %{public}d', v.path, v.id, survivorId);
+        } else {
+          await this.removeSongCompletelyCore(st, v.id);
+          hilog.info(DOMAIN, TAG, 'retired path=%{public}s id=%{public}d (no survivor)', v.path, v.id);
+        }
+        retired++;
       }
-      if (survivorId > 0) {
-        await this.mergeSongs(v.id, survivorId);
-        const pred = new relationalStore.RdbPredicates('songs');
-        pred.equalTo('id', v.id);
-        await st.delete(pred);
-        hilog.info(DOMAIN, TAG, 'retired path=%{public}s id=%{public}d -> merged into %{public}d', v.path, v.id, survivorId);
-      } else {
-        await this.removeSongCompletely(v.id);
-        hilog.info(DOMAIN, TAG, 'retired path=%{public}s id=%{public}d (no survivor)', v.path, v.id);
-      }
-      retired++;
+      return retired;
+    });
+  }
+
+  private static sanitizeOrderBy(orderBy: string): string {
+    const trimmed = orderBy.trim();
+    if (trimmed.length === 0) {
+      return '';
     }
-    return retired;
+    if (/^[a-zA-Z0-9_.,\s]+$/.test(trimmed)) {
+      return trimmed;
+    }
+    hilog.warn(DOMAIN, TAG, 'rejected unsafe orderBy: %{public}s', trimmed);
+    return '';
   }
 
   async querySongs(where: string, args: Array<string | number>, orderBy: string, limit: number, offset: number): Promise<Song[]> {
-    const st = this.storeOrThrow();
     let sql = `SELECT ${Db.SONG_COLS} FROM songs`;
     if (where.length > 0) {
       sql += ` WHERE ${where}`;
     }
-    if (orderBy.length > 0) {
-      sql += ` ORDER BY ${orderBy}`;
+    const safeOrder = Db.sanitizeOrderBy(orderBy);
+    if (safeOrder.length > 0) {
+      sql += ` ORDER BY ${safeOrder}`;
     }
-    sql += ` LIMIT ${limit} OFFSET ${offset}`;
-    const rs = await st.querySql(sql, args);
-    const out: Song[] = [];
-    while (rs.goToNextRow()) {
-      out.push(Db.rowToSong(rs));
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
+    const safeOffset = Math.max(0, Math.floor(Number.isFinite(offset) ? offset : 0));
+    sql += ' LIMIT ? OFFSET ?';
+    const bindArgs: Array<relationalStore.ValueType> = [];
+    for (const a of args) {
+      bindArgs.push(a);
     }
-    rs.close();
-    return out;
+    bindArgs.push(safeLimit, safeOffset);
+    return this.withResultSet(sql, bindArgs, (rs: relationalStore.ResultSet): Song[] => {
+      const out: Song[] = [];
+      while (rs.goToNextRow()) {
+        out.push(Db.rowToSong(rs));
+      }
+      return out;
+    });
   }
 
   async countSongs(): Promise<number> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT COUNT(*) FROM songs');
-    let n = 0;
-    if (rs.goToFirstRow()) {
-      n = rs.getLong(0);
-    }
-    rs.close();
-    return n;
+    return this.withResultSet('SELECT COUNT(*) FROM songs', [],
+      (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(0) : 0);
   }
 
   // ============ favorites ============
 
   async isFavorite(songId: number): Promise<boolean> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT song_id FROM favorites WHERE song_id = ?', [songId]);
-    const hit = rs.goToFirstRow();
-    rs.close();
-    return hit;
+    return this.withResultSet('SELECT song_id FROM favorites WHERE song_id = ?', [songId],
+      (rs: relationalStore.ResultSet): boolean => rs.goToFirstRow());
   }
 
   async getFavoriteIds(): Promise<Set<number>> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT song_id FROM favorites ORDER BY created_at DESC');
-    const out = new Set<number>();
-    while (rs.goToNextRow()) {
-      out.add(rs.getLong(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet('SELECT song_id FROM favorites ORDER BY created_at DESC', [],
+      (rs: relationalStore.ResultSet): Set<number> => {
+        const out = new Set<number>();
+        while (rs.goToNextRow()) {
+          out.add(rs.getLong(0));
+        }
+        return out;
+      });
   }
 
   async setFavorite(songId: number, fav: boolean): Promise<void> {
@@ -769,12 +840,12 @@ export class Db {
   }
 
   async dumpArtPaths(): Promise<void> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT title, art_path FROM songs LIMIT 12');
-    while (rs.goToNextRow()) {
-      hilog.info(DOMAIN, TAG, 'art[%{public}s] = %{public}s', rs.getString(0), rs.getString(1));
-    }
-    rs.close();
+    await this.withResultSet('SELECT title, art_path FROM songs LIMIT 12', [],
+      (rs: relationalStore.ResultSet): void => {
+        while (rs.goToNextRow()) {
+          hilog.info(DOMAIN, TAG, 'art[%{public}s] = %{public}s', rs.getString(0), rs.getString(1));
+        }
+      });
   }
 
   // 迁移:存量 art_path 补 file:// 前缀
@@ -788,70 +859,75 @@ export class Db {
     }
   }
 
-  // ============ 队列持久化(双写:内存为权威) ============
+  // ============ 队列持久化(双写:内存为权威,事务保护) ============
+
+  async saveQueueCore(st: relationalStore.RdbStore, queueId: string, title: string, songIds: number[],
+    activeIndex: number, activePosMs: number, repeat: RepeatMode, shuffled: boolean): Promise<void> {
+    const now = Date.now();
+    const qBucket: relationalStore.ValuesBucket = {
+      'id': queueId,
+      'title': title,
+      'created_at': now,
+      'last_active_at': now,
+      'active_index': activeIndex,
+      'active_pos_ms': activePosMs,
+      'repeat_mode': repeat,
+      'shuffle_order': shuffled ? '1' : ''
+    };
+    await st.insert('queues', qBucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+    const delPred = new relationalStore.RdbPredicates('queue_items');
+    delPred.equalTo('queue_id', queueId);
+    await st.delete(delPred);
+    for (let i = 0; i < songIds.length; i++) {
+      const b: relationalStore.ValuesBucket = {
+        'queue_id': queueId, 'position': i, 'song_id': songIds[i]
+      };
+      await st.insert('queue_items', b);
+    }
+  }
 
   async saveQueue(queueId: string, title: string, songIds: number[], activeIndex: number, activePosMs: number,
     repeat: RepeatMode, shuffled: boolean): Promise<void> {
-    const st = this.storeOrThrow();
     try {
-      const now = Date.now();
-      const qBucket: relationalStore.ValuesBucket = {
-        'id': queueId,
-        'title': title,
-        'created_at': now,
-        'last_active_at': now,
-        'active_index': activeIndex,
-        'active_pos_ms': activePosMs,
-        'repeat_mode': repeat,
-        'shuffle_order': shuffled ? '1' : ''
-      };
-      await st.insert('queues', qBucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
-      const delPred = new relationalStore.RdbPredicates('queue_items');
-      delPred.equalTo('queue_id', queueId);
-      await st.delete(delPred);
-      for (let i = 0; i < songIds.length; i++) {
-        const b: relationalStore.ValuesBucket = {
-          'queue_id': queueId, 'position': i, 'song_id': songIds[i]
-        };
-        await st.insert('queue_items', b);
-      }
+      await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        await this.saveQueueCore(st, queueId, title, songIds, activeIndex, activePosMs, repeat, shuffled);
+      });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'saveQueue fail %{public}s', (e as Error).message);
     }
   }
 
   async loadLastQueue(): Promise<QueueSnapshot | null> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT id, title, active_index, active_pos_ms, repeat_mode, shuffle_order FROM queues ORDER BY last_active_at DESC LIMIT 1');
-      if (!rs.goToFirstRow()) {
-        rs.close();
+      let id = '';
+      const snap = await this.withResultSet(
+        'SELECT id, title, active_index, active_pos_ms, repeat_mode, shuffle_order FROM queues ORDER BY last_active_at DESC LIMIT 1',
+        [],
+        (rs: relationalStore.ResultSet): QueueSnapshot | null => {
+          if (!rs.goToFirstRow()) {
+            return null;
+          }
+          id = rs.getString(rs.getColumnIndex('id'));
+          const s = new QueueSnapshot();
+          s.title = rs.getString(rs.getColumnIndex('title'));
+          s.activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
+          s.posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
+          s.repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
+          s.shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
+          return s;
+        });
+      if (snap === null) {
         return null;
       }
-      const id = rs.getString(rs.getColumnIndex('id'));
-      const title = rs.getString(rs.getColumnIndex('title'));
-      const activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
-      const posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
-      const repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
-      const shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
-      rs.close();
-      const rs2 = await st.querySql('SELECT song_id FROM queue_items WHERE queue_id = ? ORDER BY position', [id]);
-      const songIds: number[] = [];
-      while (rs2.goToNextRow()) {
-        songIds.push(rs2.getLong(0));
-      }
-      rs2.close();
-      if (songIds.length === 0) {
-        return null;
-      }
-      const snap = new QueueSnapshot();
-      snap.songIds = songIds;
-      snap.activeIndex = activeIndex;
-      snap.posMs = posMs;
-      snap.repeat = repeat;
-      snap.shuffled = shuffled;
-      snap.title = title;
-      return snap;
+      snap.songIds = await this.withResultSet('SELECT song_id FROM queue_items WHERE queue_id = ? ORDER BY position', [id],
+        (rs2: relationalStore.ResultSet): number[] => {
+          const songIds: number[] = [];
+          while (rs2.goToNextRow()) {
+            songIds.push(rs2.getLong(0));
+          }
+          return songIds;
+        });
+      return snap.songIds.length > 0 ? snap : null;
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'loadLastQueue fail %{public}s', (e as Error).message);
       return null;
@@ -861,14 +937,8 @@ export class Db {
   // ============ 歌词缓存 ============
 
   async getLyricsCache(songId: number): Promise<string> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql('SELECT lrc FROM lyrics_cache WHERE song_id = ?', [songId]);
-    let out = '';
-    if (rs.goToFirstRow()) {
-      out = rs.getString(0);
-    }
-    rs.close();
-    return out;
+    return this.withResultSet('SELECT lrc FROM lyrics_cache WHERE song_id = ?', [songId],
+      (rs: relationalStore.ResultSet): string => rs.goToFirstRow() ? rs.getString(0) : '');
   }
 
   async putLyricsCache(songId: number, lrc: string): Promise<void> {
@@ -880,14 +950,14 @@ export class Db {
   // ============ 黑名单(incl_excl type=1) ============
 
   async getBlacklist(): Promise<string[]> {
-    const st = this.storeOrThrow();
-    const rs = await st.querySql("SELECT path FROM incl_excl WHERE type = 1 ORDER BY path");
-    const out: string[] = [];
-    while (rs.goToNextRow()) {
-      out.push(rs.getString(0));
-    }
-    rs.close();
-    return out;
+    return this.withResultSet('SELECT path FROM incl_excl WHERE type = 1 ORDER BY path', [],
+      (rs: relationalStore.ResultSet): string[] => {
+        const out: string[] = [];
+        while (rs.goToNextRow()) {
+          out.push(rs.getString(0));
+        }
+        return out;
+      });
   }
 
   async addBlacklist(path: string): Promise<void> {
@@ -904,32 +974,33 @@ export class Db {
   }
 
   async loadQueueById(queueId: string): Promise<QueueSnapshot | null> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT id, title, active_index, active_pos_ms, repeat_mode, shuffle_order FROM queues WHERE id = ?', [queueId]);
-      if (!rs.goToFirstRow()) {
-        rs.close();
+      const snap = await this.withResultSet(
+        'SELECT id, title, active_index, active_pos_ms, repeat_mode, shuffle_order FROM queues WHERE id = ?',
+        [queueId],
+        (rs: relationalStore.ResultSet): QueueSnapshot | null => {
+          if (!rs.goToFirstRow()) {
+            return null;
+          }
+          const s = new QueueSnapshot();
+          s.title = rs.getString(rs.getColumnIndex('title'));
+          s.activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
+          s.posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
+          s.repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
+          s.shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
+          return s;
+        });
+      if (snap === null) {
         return null;
       }
-      const title = rs.getString(rs.getColumnIndex('title'));
-      const activeIndex = rs.getLong(rs.getColumnIndex('active_index'));
-      const posMs = rs.getLong(rs.getColumnIndex('active_pos_ms'));
-      const repeat = rs.getLong(rs.getColumnIndex('repeat_mode')) as RepeatMode;
-      const shuffled = rs.getString(rs.getColumnIndex('shuffle_order')).length > 0;
-      rs.close();
-      const rs2 = await st.querySql('SELECT song_id FROM queue_items WHERE queue_id = ? ORDER BY position', [queueId]);
-      const songIds: number[] = [];
-      while (rs2.goToNextRow()) {
-        songIds.push(rs2.getLong(0));
-      }
-      rs2.close();
-      const snap = new QueueSnapshot();
-      snap.songIds = songIds;
-      snap.activeIndex = activeIndex;
-      snap.posMs = posMs;
-      snap.repeat = repeat;
-      snap.shuffled = shuffled;
-      snap.title = title;
+      snap.songIds = await this.withResultSet('SELECT song_id FROM queue_items WHERE queue_id = ? ORDER BY position', [queueId],
+        (rs2: relationalStore.ResultSet): number[] => {
+          const songIds: number[] = [];
+          while (rs2.goToNextRow()) {
+            songIds.push(rs2.getLong(0));
+          }
+          return songIds;
+        });
       return snap;
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'loadQueueById fail %{public}s', (e as Error).message);
@@ -938,14 +1009,15 @@ export class Db {
   }
 
   async deleteQueueById(queueId: string): Promise<void> {
-    const st = this.storeOrThrow();
     try {
-      const pred = new relationalStore.RdbPredicates('queues');
-      pred.equalTo('id', queueId);
-      await st.delete(pred);
-      const pred2 = new relationalStore.RdbPredicates('queue_items');
-      pred2.equalTo('queue_id', queueId);
-      await st.delete(pred2);
+      await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        const pred = new relationalStore.RdbPredicates('queues');
+        pred.equalTo('id', queueId);
+        await st.delete(pred);
+        const pred2 = new relationalStore.RdbPredicates('queue_items');
+        pred2.equalTo('queue_id', queueId);
+        await st.delete(pred2);
+      });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'deleteQueueById fail %{public}s', (e as Error).message);
     }
@@ -954,16 +1026,17 @@ export class Db {
   // ============ 播放统计 ============
 
   async recordPlay(songId: number, msPlayed: number): Promise<void> {
-    const st = this.storeOrThrow();
     try {
       const now = Date.now();
-      await st.executeSql('INSERT INTO history(song_id, played_at, ms_played) VALUES (?, ?, ?)', [songId, now, msPlayed]);
-      await st.executeSql(
-        `INSERT INTO play_count(song_id, count, total_ms, last_played) VALUES (?, 1, ?, ?)
-         ON CONFLICT(song_id) DO UPDATE SET count = count + 1, total_ms = total_ms + ?, last_played = ?`,
-        [songId, msPlayed, now, msPlayed, now]);
-      await st.executeSql('UPDATE songs SET last_played = ? WHERE id = ?', [now, songId]);
-      // 统计变化广播:我的页统计卡经 @StorageProp('statsVer') 即时刷新(此前落库无信号,统计几乎不更新)
+      await this.runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        await st.executeSql('INSERT INTO history(song_id, played_at, ms_played) VALUES (?, ?, ?)', [songId, now, msPlayed]);
+        await st.executeSql(
+          `INSERT INTO play_count(song_id, count, total_ms, last_played) VALUES (?, 1, ?, ?)
+           ON CONFLICT(song_id) DO UPDATE SET count = count + 1, total_ms = total_ms + ?, last_played = ?`,
+          [songId, msPlayed, now, msPlayed, now]);
+        await st.executeSql('UPDATE songs SET last_played = ? WHERE id = ?', [now, songId]);
+      });
+      // 统计变化广播:我的页统计卡经 @StorageProp('statsVer') 即时刷新
       AppStorage.setOrCreate('statsVer', (AppStorage.get<number>('statsVer') ?? 0) + 1);
       hilog.info(DOMAIN, TAG, 'recordPlay song=%{public}d ms=%{public}d', songId, msPlayed);
     } catch (e) {
@@ -971,26 +1044,23 @@ export class Db {
     }
   }
 
-  // 累计播放时长(ms):play_count.total_ms 求和,无记录返回 0。
-  // 注意必须 querySql:RdbPredicates.query 的 columns 只收列名,聚合表达式 'SUM(...) AS x' 会被静默忽略恒返 0;
-  // SUM 列类型按实际读取(INTEGER→getLong / REAL→getDouble),跨 OHOS 版本类型漂移防呆。
   async getPlayStatsTotal(): Promise<number> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT COALESCE(SUM(total_ms), 0) AS total FROM play_count');
-      let v = 0;
-      if (rs.goToFirstRow()) {
-        const idx = rs.getColumnIndex('total');
-        const t = rs.getColumnTypeSync(idx);
-        if (t === relationalStore.ColumnType.REAL) {
-          v = Math.round(rs.getDouble(idx));
-        } else if (t !== relationalStore.ColumnType.NULL) {
-          v = rs.getLong(idx);
-        }
-        hilog.info(DOMAIN, TAG, 'statsTotal raw=%{public}d colType=%{public}d', v, t as number);
-      }
-      rs.close();
-      return v;
+      return await this.withResultSet('SELECT COALESCE(SUM(total_ms), 0) AS total FROM play_count', [],
+        (rs: relationalStore.ResultSet): number => {
+          let v = 0;
+          if (rs.goToFirstRow()) {
+            const idx = rs.getColumnIndex('total');
+            const t = rs.getColumnTypeSync(idx);
+            if (t === relationalStore.ColumnType.REAL) {
+              v = Math.round(rs.getDouble(idx));
+            } else if (t !== relationalStore.ColumnType.NULL) {
+              v = rs.getLong(idx);
+            }
+            hilog.info(DOMAIN, TAG, 'statsTotal raw=%{public}d colType=%{public}d', v, t as number);
+          }
+          return v;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'getPlayStatsTotal fail %{public}s', (e as Error).message);
       return 0;
@@ -999,51 +1069,55 @@ export class Db {
 
   // ============ 播放统计(M6 统计回顾) ============
 
-  // 最近播放:history JOIN songs(一条播放一条记录,可单删;hist_id 别名避免遮蔽 songs.id)
   async listRecentHistory(limit: number): Promise<HistoryRow[]> {
-    const st = this.storeOrThrow();
-    const out: HistoryRow[] = [];
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
     try {
-      const rs = await st.querySql(
+      return await this.withResultSet(
         `SELECT h.id AS hist_id, h.played_at, h.ms_played, s.* FROM history h
-         JOIN songs s ON s.id = h.song_id ORDER BY h.played_at DESC LIMIT ${limit}`);
-      while (rs.goToNextRow()) {
-        const row = new HistoryRow();
-        row.id = rs.getLong(rs.getColumnIndex('hist_id'));
-        row.playedAt = rs.getLong(rs.getColumnIndex('played_at'));
-        row.msPlayed = rs.getLong(rs.getColumnIndex('ms_played'));
-        row.song = Db.rowToSong(rs);
-        out.push(row);
-      }
-      rs.close();
+         JOIN songs s ON s.id = h.song_id ORDER BY h.played_at DESC LIMIT ?`,
+        [safeLimit],
+        (rs: relationalStore.ResultSet): HistoryRow[] => {
+          const out: HistoryRow[] = [];
+          while (rs.goToNextRow()) {
+            const row = new HistoryRow();
+            row.id = rs.getLong(rs.getColumnIndex('hist_id'));
+            row.playedAt = rs.getLong(rs.getColumnIndex('played_at'));
+            row.msPlayed = rs.getLong(rs.getColumnIndex('ms_played'));
+            row.song = Db.rowToSong(rs);
+            out.push(row);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listRecentHistory fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
-  // 最常播放:play_count JOIN songs(按次数降序;pc_* 别名避免遮蔽)
   async listMostPlayed(limit: number): Promise<MostRow[]> {
-    const st = this.storeOrThrow();
-    const out: MostRow[] = [];
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
     try {
-      const rs = await st.querySql(
+      return await this.withResultSet(
         `SELECT p.count AS pc_count, p.total_ms AS pc_total, p.last_played AS pc_last, s.*
          FROM play_count p JOIN songs s ON s.id = p.song_id
-         ORDER BY p.count DESC, p.last_played DESC LIMIT ${limit}`);
-      while (rs.goToNextRow()) {
-        const row = new MostRow();
-        row.count = rs.getLong(rs.getColumnIndex('pc_count'));
-        row.totalMs = rs.getLong(rs.getColumnIndex('pc_total'));
-        row.lastPlayed = rs.getLong(rs.getColumnIndex('pc_last'));
-        row.song = Db.rowToSong(rs);
-        out.push(row);
-      }
-      rs.close();
+         ORDER BY p.count DESC, p.last_played DESC LIMIT ?`,
+        [safeLimit],
+        (rs: relationalStore.ResultSet): MostRow[] => {
+          const out: MostRow[] = [];
+          while (rs.goToNextRow()) {
+            const row = new MostRow();
+            row.count = rs.getLong(rs.getColumnIndex('pc_count'));
+            row.totalMs = rs.getLong(rs.getColumnIndex('pc_total'));
+            row.lastPlayed = rs.getLong(rs.getColumnIndex('pc_last'));
+            row.song = Db.rowToSong(rs);
+            out.push(row);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listMostPlayed fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   async deleteHistoryRow(id: number): Promise<void> {
@@ -1060,94 +1134,88 @@ export class Db {
     await st.delete(pred);
   }
 
-  // 按日播放聚合(0.19.0 统计图表:热图/每日曲线;history epoch ms 整除分组)
   async listPlayAggByDay(days: number): Promise<DayAgg[]> {
-    const st = this.storeOrThrow();
-    const out: DayAgg[] = [];
     try {
       const since = Date.now() - days * 86400000;
-      const rs = await st.querySql(
+      return await this.withResultSet(
         'SELECT played_at/86400000 AS day, SUM(ms_played) AS ms, COUNT(*) AS n FROM history ' +
-        'WHERE played_at >= ? GROUP BY day ORDER BY day', [since]);
-      while (rs.goToNextRow()) {
-        const row = new DayAgg();
-        row.day = rs.getLong(rs.getColumnIndex('day'));
-        const msIdx = rs.getColumnIndex('ms');
-        if (rs.getColumnTypeSync(msIdx) === relationalStore.ColumnType.REAL) {
-          row.ms = Math.round(rs.getDouble(msIdx));
-        } else if (rs.getColumnTypeSync(msIdx) !== relationalStore.ColumnType.NULL) {
-          row.ms = rs.getLong(msIdx);
-        }
-        row.plays = rs.getLong(rs.getColumnIndex('n'));
-        out.push(row);
-      }
-      rs.close();
+        'WHERE played_at >= ? GROUP BY day ORDER BY day', [since],
+        (rs: relationalStore.ResultSet): DayAgg[] => {
+          const out: DayAgg[] = [];
+          while (rs.goToNextRow()) {
+            const row = new DayAgg();
+            row.day = rs.getLong(rs.getColumnIndex('day'));
+            const msIdx = rs.getColumnIndex('ms');
+            if (rs.getColumnTypeSync(msIdx) === relationalStore.ColumnType.REAL) {
+              row.ms = Math.round(rs.getDouble(msIdx));
+            } else if (rs.getColumnTypeSync(msIdx) !== relationalStore.ColumnType.NULL) {
+              row.ms = rs.getLong(msIdx);
+            }
+            row.plays = rs.getLong(rs.getColumnIndex('n'));
+            out.push(row);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listPlayAggByDay fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
-  // 艺人榜(0.21.0 统计图表增强):history JOIN songs 按艺人聚合,播放次数降序取前 limit
   async listTopArtists(days: number, limit: number): Promise<ArtistAgg[]> {
-    const st = this.storeOrThrow();
-    const out: ArtistAgg[] = [];
+    const safeLimit = Math.max(0, Math.floor(Number.isFinite(limit) ? limit : 0));
     try {
       const since = Date.now() - days * 86400000;
-      const rs = await st.querySql(
+      return await this.withResultSet(
         'SELECT s.artist AS artist, COUNT(*) AS n, SUM(h.ms_played) AS ms FROM history h ' +
         'JOIN songs s ON h.song_id = s.id WHERE h.played_at >= ? AND s.artist != \'\'' +
-        ' GROUP BY s.artist ORDER BY n DESC LIMIT ?', [since, limit]);
-      while (rs.goToNextRow()) {
-        const row = new ArtistAgg();
-        row.artist = rs.getString(rs.getColumnIndex('artist'));
-        row.plays = rs.getLong(rs.getColumnIndex('n'));
-        const msIdx = rs.getColumnIndex('ms');
-        if (rs.getColumnTypeSync(msIdx) === relationalStore.ColumnType.REAL) {
-          row.ms = Math.round(rs.getDouble(msIdx));
-        } else if (rs.getColumnTypeSync(msIdx) !== relationalStore.ColumnType.NULL) {
-          row.ms = rs.getLong(msIdx);
-        }
-        out.push(row);
-      }
-      rs.close();
+        ' GROUP BY s.artist ORDER BY n DESC LIMIT ?', [since, safeLimit],
+        (rs: relationalStore.ResultSet): ArtistAgg[] => {
+          const out: ArtistAgg[] = [];
+          while (rs.goToNextRow()) {
+            const row = new ArtistAgg();
+            row.artist = rs.getString(rs.getColumnIndex('artist'));
+            row.plays = rs.getLong(rs.getColumnIndex('n'));
+            const msIdx = rs.getColumnIndex('ms');
+            if (rs.getColumnTypeSync(msIdx) === relationalStore.ColumnType.REAL) {
+              row.ms = Math.round(rs.getDouble(msIdx));
+            } else if (rs.getColumnTypeSync(msIdx) !== relationalStore.ColumnType.NULL) {
+              row.ms = rs.getLong(msIdx);
+            }
+            out.push(row);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listTopArtists fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
-  // 近 N 天播放过的曲目 id 集合(0.21.0 智能随机防重复;DISTINCT 去重)
   async listRecentPlayedIds(days: number): Promise<number[]> {
-    const st = this.storeOrThrow();
-    const out: number[] = [];
     try {
       const since = Date.now() - days * 86400000;
-      const rs = await st.querySql(
-        'SELECT DISTINCT song_id FROM history WHERE played_at >= ?', [since]);
-      while (rs.goToNextRow()) {
-        out.push(rs.getLong(rs.getColumnIndex('song_id')));
-      }
-      rs.close();
+      return await this.withResultSet(
+        'SELECT DISTINCT song_id FROM history WHERE played_at >= ?', [since],
+        (rs: relationalStore.ResultSet): number[] => {
+          const out: number[] = [];
+          while (rs.goToNextRow()) {
+            out.push(rs.getLong(rs.getColumnIndex('song_id')));
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listRecentPlayedIds fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   // ============ 每曲进度记忆(0.19.0) ============
 
-  // 无记忆/记忆过短返回 0(调用方 <5s 不恢复)
   async getTrackPos(songId: number): Promise<number> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT pos_ms FROM track_pos WHERE song_id = ?', [songId]);
-      let v = 0;
-      if (rs.goToFirstRow()) {
-        v = rs.getLong(0);
-      }
-      rs.close();
-      return v;
+      return await this.withResultSet('SELECT pos_ms FROM track_pos WHERE song_id = ?', [songId],
+        (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(0) : 0);
     } catch (e) {
       return 0;
     }
@@ -1170,22 +1238,18 @@ export class Db {
 
   // ============ 波形包络缓存(0.19.0) ============
 
-  // BLOB → Float32Array(缓存行 buckets 与请求不符视为无效返回 null,防历史数据口径漂移)
   async getWaveform(songId: number, buckets: number): Promise<Float32Array | null> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT buckets, data FROM waveform_cache WHERE song_id = ?', [songId]);
-      let out: Float32Array | null = null;
-      if (rs.goToFirstRow()) {
-        if (rs.getLong(rs.getColumnIndex('buckets')) === buckets) {
-          const blob = rs.getBlob(rs.getColumnIndex('data'));
-          if (blob !== undefined && blob !== null && blob.byteLength >= 4) {
-            out = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+      return await this.withResultSet('SELECT buckets, data FROM waveform_cache WHERE song_id = ?', [songId],
+        (rs: relationalStore.ResultSet): Float32Array | null => {
+          if (rs.goToFirstRow() && rs.getLong(rs.getColumnIndex('buckets')) === buckets) {
+            const blob = rs.getBlob(rs.getColumnIndex('data'));
+            if (blob !== undefined && blob !== null && blob.byteLength >= 4) {
+              return new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
+            }
           }
-        }
-      }
-      rs.close();
-      return out;
+          return null;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'getWaveform fail %{public}s', (e as Error).message);
       return null;
@@ -1195,8 +1259,9 @@ export class Db {
   async putWaveform(songId: number, buckets: number, data: Float32Array): Promise<void> {
     const st = this.storeOrThrow();
     try {
+      const slice = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
       const bucket: relationalStore.ValuesBucket = {
-        'song_id': songId, 'buckets': buckets, 'data': new Uint8Array(data.buffer)
+        'song_id': songId, 'buckets': buckets, 'data': new Uint8Array(slice)
       };
       await st.insert('waveform_cache', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
     } catch (e) {
@@ -1207,16 +1272,15 @@ export class Db {
   // ============ EQ 作用域覆盖(song:/album: target) ============
 
   async getEqAssign(target: string): Promise<number[] | null> {
-    const st = this.storeOrThrow();
     try {
-      const rs = await st.querySql('SELECT bands FROM eq_assign WHERE target = ?', [target]);
-      let out: number[] | null = null;
-      if (rs.goToFirstRow()) {
-        const bands = Db.parseBands(rs.getString(0));
-        out = bands.length === 31 ? bands : null;
-      }
-      rs.close();
-      return out;
+      return await this.withResultSet('SELECT bands FROM eq_assign WHERE target = ?', [target],
+        (rs: relationalStore.ResultSet): number[] | null => {
+          if (rs.goToFirstRow()) {
+            const bands = Db.parseBands(rs.getString(0));
+            return bands.length === 31 ? bands : null;
+          }
+          return null;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'getEqAssign fail %{public}s', (e as Error).message);
       return null;
@@ -1267,22 +1331,23 @@ export class Db {
   }
 
   async listEqPresets(): Promise<Array<EqPresetRow>> {
-    const st = this.storeOrThrow();
-    const out: Array<EqPresetRow> = [];
     try {
-      const rs = await st.querySql('SELECT id, name, bands FROM eq_presets ORDER BY id');
-      while (rs.goToNextRow()) {
-        const row = new EqPresetRow();
-        row.id = rs.getLong(0);
-        row.name = rs.getString(1);
-        row.bands = Db.parseBands(rs.getString(2));
-        out.push(row);
-      }
-      rs.close();
+      return await this.withResultSet('SELECT id, name, bands FROM eq_presets ORDER BY id', [],
+        (rs: relationalStore.ResultSet): Array<EqPresetRow> => {
+          const out: Array<EqPresetRow> = [];
+          while (rs.goToNextRow()) {
+            const row = new EqPresetRow();
+            row.id = rs.getLong(0);
+            row.name = rs.getString(1);
+            row.bands = Db.parseBands(rs.getString(2));
+            out.push(row);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listEqPresets fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   async saveEqPreset(name: string, bands: number[]): Promise<number> {

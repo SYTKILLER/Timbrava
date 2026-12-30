@@ -28,6 +28,7 @@ import { QueueBoardDest } from './queue/QueueBoard';
 import { TagEditorDest } from './detail/TagEditor';
 import { DuplicatesDest } from './library/Duplicates';
 import { SmartPlEditorDest } from './playlist/SmartPlEditor';
+import { PlayHistoryDest } from './detail/PlayHistory';
 
 const TAG = '[Timbrava][Index]';
 const DOMAIN = 0x0001;
@@ -369,6 +370,8 @@ struct Index {
       SmartPlEditorDest()
     } else if (name === 'DrivingMode') {
       DrivingModeDest()
+    } else if (name === 'PlayHistory') {
+      PlayHistoryDest()
     }
   }
 }

@@ -208,17 +208,23 @@ export struct LibraryTab {
         this.sortSongs = v;
       }
       done();
+    }).catch((): void => {
+      done();
     });
     db.getSetting('sortAlbums', 'name').then((v: string): void => {
       if (['name', 'artist', 'added', 'songs'].indexOf(v) >= 0) {
         this.sortAlbums = v;
       }
       done();
+    }).catch((): void => {
+      done();
     });
     db.getSetting('sortArtists', 'name').then((v: string): void => {
       if (['name', 'songs'].indexOf(v) >= 0) {
         this.sortArtists = v;
       }
+      done();
+    }).catch((): void => {
       done();
     });
   }

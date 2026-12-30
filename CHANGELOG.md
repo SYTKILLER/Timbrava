@@ -7,6 +7,31 @@
 
 ## [Unreleased]
 
+### Fixed(0.25.3 代码审查 Wave 2+3 专项:RDB 单连接与事务 / 备份完整 / 全量 P1 UI 与路由 / 卡片与解析器修复)
+
+- **数据库单连接、安全游标与事务保护（DATA-P1-01 / DATA-P1-02 / NEW-P1-02 / DATA-P1-03 / DATA-P1-04 / DATA-P2-01 / DATA-P2-02）**：
+  - `PlaylistRepo` 移除独立 `getRdbStore` 与滞后的 `SONG_COLS`，全面复用 `Db` 单一 `RdbStore` 与完整 29 列 `Db.rowToSong()`（补齐 `fp`/`hash`/`pcm_md5`/`date_added`）。
+  - `Db` 新增 `withResultSet()` 与串行化 `runInTransaction()`，覆盖 `Db`/`PlaylistRepo`/`BackupService`/`QueueService` 全量 60 处 `querySql` 游标防泄漏，消除嵌套游标；`mergeSongs` 停止吞错并随 `retireSongsByPaths`、`removeSongCompletely`、`deleteSongsByPaths`、`saveQueue`、`deleteQueueById`、`recordPlay`、`deletePlaylist`、`addSongs`、`removeSongAt`（防 `UNIQUE` 冲突两段位次更新）、`BackupService.restore` 全量事务化。
+  - `getSongsByPathPrefix` 与 `ScanService` 黑名单补齐 `/` 路径分隔符边界与 `LIKE ESCAPE '\'` 转义（防止同名兄弟目录被误退役）；`querySongs`/`listRecentHistory`/`listMostPlayed`/`SmartPl` `LIMIT`/`OFFSET` 改参数绑定并校验 `orderBy`；`Db.putWaveform()` 按 `byteOffset`/`byteLength` 切片存储。
+- **备份恢复完整性与设置即时生效（SVC-P0-02 / SVC-P1-05）**：
+  - `PlaylistRepo.addSongs()` 入口拦截 `playlistId <= 0`，`Db.init()` 清理历史 `playlist_id <= 0` 孤儿脏行；`BackupService.restore()` 重名歌单查已有 id 合并去重。
+  - `SettingsService.load(force = true)` 支持恢复后强制重载并联动 `PlayerBridge.notifyDspChanged()` 与 `QueueService.restoreLoopExt()`；备份升级至 v2（兼容 v1），补齐 `smart_playlists`/`eq_assign`/`track_pos`/`play_count`/`history`/`lyrics_cache` 6 张用户表，过滤内部迁移键与 `cardFormIds`，导入增加 20MB 体积上限与 `finally` 关 fd。
+- **UI 坏损与导航路由对齐（UI-P1-01~03 / UI-P1-05~11 / NAV-P1-01 / NEW-P1-04）**：
+  - `SmartPlEditor` 名称输入框补 `.onChange` 及稳定规则 key；`SelActionBar` 4 按钮改 `.layoutWeight(1)`；`TagEditor` 单曲 3 栏改 `.layoutWeight(1)`；`PlayHistory` 修复 `[object Object]` 队列标题并修复日/周柱图宽溢出与等高问题。
+  - `router_map.json`（补 `LibraryManage`/`Settings`）与 `Index.ets` `pagesMap()`（补 `PlayHistory`）双向对齐。
+  - `FullPlayer` 折叠悬停态避免双渲染控制区与共享 `waveCtx`；`MoreSheetPanel` 补 `@StorageProp` 监听与桌面歌词开启失败回滚；`onLibChanged()` 消除空指针强转；`DrivingMode`/`Equalizer` 补离页 `disposed` 守卫消除横屏锁死竞态；`LyricsEditor` 补 `openTargetOf()`、异步文件头读取、稳定行 id key 防敲字失焦及导出 `finally` 关 fd；`LibraryTab.loadSorts()` 补 `.catch()` 防曲库永久空白。
+- **服务与桌面卡片修复（SVC-P1-06 / DATA-P1-06 / SVC-P1-07 / ABL-P1-01 / NEW-P1-04）**：
+  - `CoverSuperRes` 增加 `inflightKey` 与代际取消防跨曲串图，并联动 `FullPlayer` 切歌先卸载 `srPm` 后延迟释放旧 `PixelMap` 防内存泄漏。
+  - `ScanService.saveCover()` 缓存命中补 `file://` 前缀，写入改临时文件+rename+`finally` 防 0 字节毒化缓存。
+  - `LrcLibClient` 清理竞速 `setTimeout` + 防未捕获 rejection + HTTP 429/503 退避；`ScanService` 歌词预取与 SHA-256 哈希解耦、改用原始 `artist`/`title` 判空并增加 800ms 节流与连续失败熔断。
+  - `EntryFormAbility` 串行化 `formIds` 读写并实现 `onUpdateForm`；`PlayCard` 播控按钮改 `'call'` 走 `EntryAbility.callee` 后台控播不拉前台（点击曲目信息区打开应用）；`PlayerController` 推送前按需刷新 `cardFormIds`。
+- **格式解析器与解码器修复（DATA-P1-05 / DATA-P1-07~09 / NEW-P1-03 / CPP-P1-05 / CPP-P1-06 / DATA-P2-03~05）**：
+  - `ScanService` CUE 支持 BOM + UTF-8/GB18030/Shift-JIS 解码、拦截 `../` 路径穿越、按音频本体真实 stat 复用 `fp` 并建立 `.cue`+音频双 stat 重扫缓存；原位更新补齐 `rg_album_gain`/`rg_album_peak`。
+  - `LyricsExtractor` 修复 ID3v2.4 synchsafe 帧长/extended header/帧级 unsync 与 `SYLT` 误解；MP4 校验 `ftyp` 沿 atom 树解析并修正 `payloadStart` 停止截断末尾 4 字节。
+  - `MetaParse` 修复 APE v3.98+ 12B 头偏移错、APEv2 footer 向前读取越界与 Vorbis 边界检查。
+  - `wav_decoder.cpp` 正确跳过 `fmt > 64B` 余量与 RIFF 奇数块 pad，校验通道数与文件大小；`dsd_decoder.cpp` 增加 `fstat` 边界防有符号溢出，尾帧越界以 DSD 静音字节 `0x69` 填充消除结尾爆音；`M3U` 导出过滤 `\r\n`。
+- 版本号 0.25.3 / versionCode 25003。
+
 ### Fixed(0.25.2 代码审查 Wave 0+1 专项:安全加固 / 防文件与库损毁 / Native 并发崩溃 / PEQ 与核心播放修复)
 
 - **安全加固（SEC-P0-01 / CPP-P0-05）**：`EntryAbility.runDebugCommands()` 与 `ScanService.ensureSandboxRoot()` 权限修改改由 `BuildProfile.DEBUG` 严格守卫，正式包彻底关闭外部 `Want` 调试命令入口；`timbrava_napi.cpp` 的 `JChmodPath` 改用 `#ifdef TIMBRAVA_DEBUG_TOOLS` 隔离（仅 `CMakeLists.txt` `Debug` 构建定义）且移除 `0o777`；Debug 模式下 `debugClone` 增加上限（≤200）、异步拷贝与 `finally` 关 fd。

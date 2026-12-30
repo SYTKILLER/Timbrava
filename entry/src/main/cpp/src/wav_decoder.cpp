@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <sys/stat.h>
 #include <vector>
 
 namespace timbrava {
@@ -36,6 +37,9 @@ bool WavDecoder::openFile(int fd, const TrackInfo &hint)
         return false;
     }
 
+    struct stat st {};
+    const int64_t fileSize = (::fstat(dupFd, &st) == 0 && st.st_size > 0) ? static_cast<int64_t>(st.st_size) : -1;
+
     // dup 共享文件偏移:前序探测可能已消费字节,统一回卷
     if (fseek(file_, 0, SEEK_SET) != 0) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "fseek rewind fail errno=%{public}d", errno);
@@ -54,16 +58,18 @@ bool WavDecoder::openFile(int fd, const TrackInfo &hint)
     uint16_t bits = 0;
     std::vector<uint8_t> chunk;
 
-    // 遍历 chunk。对 rf64 等超长 data 支持:本仓 P0 以常规 wav 为准。
+    // 遍历 chunk(正确跳过扩展 fmt>64B 余量与 RIFF 奇数块 pad 字节)
     while (!haveFmt || !haveData) {
         uint8_t ch[8];
         if (fread(ch, 1, 8, file_) != 8) {
             break;
         }
         uint32_t sz = rdU32(ch + 4);
+        const int64_t paddedSz = static_cast<int64_t>(sz) + static_cast<int64_t>(sz & 1u);
         if (std::memcmp(ch, "fmt ", 4) == 0) {
-            chunk.assign(sz > 64 ? 64 : sz, 0);
-            size_t got = fread(chunk.data(), 1, chunk.size(), file_);
+            const size_t toRead = sz > 64u ? 64u : static_cast<size_t>(sz);
+            chunk.assign(toRead, 0);
+            const size_t got = fread(chunk.data(), 1, toRead, file_);
             if (got < 16) {
                 break;
             }
@@ -76,26 +82,36 @@ bool WavDecoder::openFile(int fd, const TrackInfo &hint)
                 audioFormat = rdU16(chunk.data() + 24);
             }
             haveFmt = true;
-            sz = 0; // 已按 chunk.size() 消费
-        } else if (std::memcmp(ch, "data", 4) == 0) {
-            dataOffset_ = ftell(file_);
-            dataBytes_ = sz;
-            haveData = true;
-            // data 后通常无 fmt;若 fmt 在 data 后(不规范),P0 不支持
-        }
-        // 跳过未消费部分
-        if (sz > 0) {
-            if (fseek(file_, static_cast<long>(sz) + (sz & 1), SEEK_CUR) != 0) {
+            const int64_t skip = paddedSz - static_cast<int64_t>(got);
+            if (skip > 0 && fseek(file_, static_cast<long>(skip), SEEK_CUR) != 0) {
                 break;
             }
-        } else if (std::memcmp(ch, "fmt ", 4) != 0 && std::memcmp(ch, "data", 4) != 0) {
-            // sz==0 的其它 chunk 无需跳
+        } else if (std::memcmp(ch, "data", 4) == 0) {
+            dataOffset_ = ftell(file_);
+            dataBytes_ = static_cast<int64_t>(sz);
+            if (fileSize >= 0 && dataOffset_ >= 0) {
+                const int64_t avail = std::max<int64_t>(0, fileSize - dataOffset_);
+                if (dataBytes_ > avail) {
+                    dataBytes_ = avail;
+                }
+            }
+            haveData = true;
+            if (haveFmt) {
+                break; // fmt 与 data 均就绪,无需无谓跳过整段 data
+            }
+            if (paddedSz > 0 && fseek(file_, static_cast<long>(paddedSz), SEEK_CUR) != 0) {
+                break;
+            }
+        } else {
+            if (paddedSz > 0 && fseek(file_, static_cast<long>(paddedSz), SEEK_CUR) != 0) {
+                break;
+            }
         }
     }
 
-    if (!haveFmt || !haveData || channels == 0 || sampleRate == 0) {
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "fmt/data 缺失 fmt=%{public}d data=%{public}d",
-                     haveFmt ? 1 : 0, haveData ? 1 : 0);
+    if (!haveFmt || !haveData || channels < 1 || channels > 8 || sampleRate == 0) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "fmt/data 非法 fmt=%{public}d data=%{public}d ch=%{public}d",
+                     haveFmt ? 1 : 0, haveData ? 1 : 0, channels);
         return false;
     }
     if (fseek(file_, static_cast<long>(dataOffset_), SEEK_SET) != 0) {

@@ -1261,10 +1261,10 @@ export class PlayerController {
   }
 
   // ============ 服务卡片推送(M5) ============
-  // formId 由 EntryFormAbility 持久化在 RDB(跨进程);此处节流读列表并 formProvider.updateForm。
+  // formId 由 EntryFormAbility 持久化在 RDB(跨进程);每次推送前按需刷新列表,支持运行中新添卡片即时收推。
   private cardPushTimer: number = -1;
   private cardFormIds: string[] = [];
-  private cardFormIdsLoaded: boolean = false;
+  private cardFormIdsLoadedAt: number = 0;
 
   private pushCardThrottled(): void {
     if (this.cardPushTimer >= 0) {
@@ -1277,16 +1277,20 @@ export class PlayerController {
   }
 
   private pushCardNow(): void {
-    if (!this.cardFormIdsLoaded) {
+    const now = Date.now();
+    if (now - this.cardFormIdsLoadedAt > 5000) {
+      this.cardFormIdsLoadedAt = now;
       Db.get().getSetting('cardFormIds', '').then((raw: string): void => {
         this.cardFormIds = raw.length > 0 ? raw.split(',').filter((s: string): boolean => s.length > 0) : [];
-        this.cardFormIdsLoaded = true;
-        if (this.cardFormIds.length > 0) {
-          this.pushCardNow();
-        }
+        this.sendCardUpdate();
+      }).catch((): void => {
       });
       return;
     }
+    this.sendCardUpdate();
+  }
+
+  private sendCardUpdate(): void {
     if (this.cardFormIds.length === 0) {
       return;
     }

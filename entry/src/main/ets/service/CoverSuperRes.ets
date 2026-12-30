@@ -29,9 +29,22 @@ export class CoverSuperRes {
   private lastKey: string = '';
   private lastPm: image.PixelMap | null = null;
   private inflight: Promise<image.PixelMap | null> | null = null;
+  private inflightKey: string = '';
+  private reqGen: number = 0;
 
   available(): boolean {
     return this.supported;
+  }
+
+  private scheduleRelease(pm: image.PixelMap | null): void {
+    if (pm === null) {
+      return;
+    }
+    // 延迟一帧释放,确保 Image 组件已卸载对旧 PixelMap 的渲染引用
+    setTimeout((): void => {
+      pm.release().catch((): void => {
+      });
+    }, 120);
   }
 
   // 失败/不支持/封面够大 → null(调用方回退原图)
@@ -42,16 +55,36 @@ export class CoverSuperRes {
     if (this.lastKey === songKey && this.lastPm !== null) {
       return this.lastPm;
     }
-    if (this.inflight !== null) {
+    if (this.inflight !== null && this.inflightKey === songKey) {
       return this.inflight;
     }
-    this.inflight = this.run(songKey, artPath);
-    const r = await this.inflight;
-    this.inflight = null;
-    return r;
+    const myGen = ++this.reqGen;
+    const prev = this.inflight;
+    const task = (async (): Promise<image.PixelMap | null> => {
+      if (prev !== null) {
+        try {
+          await prev;
+        } catch (e) {
+        }
+      }
+      if (myGen !== this.reqGen) {
+        return null;
+      }
+      return this.run(songKey, artPath, myGen);
+    })();
+    this.inflight = task;
+    this.inflightKey = songKey;
+    try {
+      return await task;
+    } finally {
+      if (this.inflight === task) {
+        this.inflight = null;
+        this.inflightKey = '';
+      }
+    }
   }
 
-  private async run(key: string, artPath: string): Promise<image.PixelMap | null> {
+  private async run(key: string, artPath: string, gen: number): Promise<image.PixelMap | null> {
     let src: image.ImageSource | null = null;
     let inputPm: image.PixelMap | null = null;
     try {
@@ -60,12 +93,18 @@ export class CoverSuperRes {
         return null;
       }
       const info = await src.getImageInfo();
+      if (gen !== this.reqGen) {
+        return null;
+      }
       const side = Math.min(info.size.width, info.size.height);
       if (side <= 0 || side >= MIN_SIDE_VP) {
         hilog.info(DOMAIN, TAG, 'sr skip %{public}dx%{public}d(>=500)', info.size.width, info.size.height);
         return null; // 封面已够大,无需超分
       }
       inputPm = await src.createPixelMap();
+      if (gen !== this.reqGen) {
+        return null;
+      }
       if (this.analyzer === null) {
         this.analyzer = await imageSuperResolution.ImageSRAnalyzer.create();
       }
@@ -74,8 +113,18 @@ export class CoverSuperRes {
       if (resp === null || resp.pixelMap === null) {
         return null;
       }
+      if (gen !== this.reqGen) {
+        // 已切曲:直接释放过期超分结果,避免跨曲串图与内存泄漏
+        resp.pixelMap.release().catch((): void => {
+        });
+        return null;
+      }
+      const oldPm = this.lastPm;
       this.lastKey = key;
       this.lastPm = resp.pixelMap;
+      if (oldPm !== null && oldPm !== resp.pixelMap) {
+        this.scheduleRelease(oldPm);
+      }
       hilog.info(DOMAIN, TAG, 'sr ok %{public}dx%{public}d -> sr', info.size.width, info.size.height);
       return this.lastPm;
     } catch (e) {

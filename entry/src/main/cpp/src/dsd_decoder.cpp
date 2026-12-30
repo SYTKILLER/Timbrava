@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define LOG_TAG "[TimbravaNative][Dsd]"
@@ -104,6 +106,8 @@ bool DsdDecoder::openFile(int fd, const TrackInfo &hint)
         ::close(dupFd);
         return false;
     }
+    struct stat st {};
+    fileSize_ = (::fstat(dupFd, &st) == 0 && st.st_size > 0) ? static_cast<int64_t>(st.st_size) : 0;
     if (fseek(file_, 0, SEEK_SET) != 0) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0, LOG_TAG, "fseek rewind fail");
     }
@@ -197,16 +201,27 @@ bool DsdDecoder::parseDsf()
         return false;
     }
     dataStart_ = ftell(file_);
-    dataSize_ = static_cast<int64_t>(dataSize);
+    if (dataStart_ < 0 || (fileSize_ > 0 && dataStart_ >= fileSize_)) {
+        return false;
+    }
+    const uint64_t maxAvail = fileSize_ > 0 ? static_cast<uint64_t>(fileSize_ - dataStart_)
+                                            : static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - dataStart_);
+    const uint64_t clampedData = std::min<uint64_t>(dataSize, maxAvail);
+    dataSize_ = static_cast<int64_t>(clampedData);
     chNum_ = static_cast<int>(channelNum);
+    if (blockSize > 1024u * 1024u) {
+        return false;
+    }
     blockSize_ = blockSize > 0 ? static_cast<int64_t>(blockSize) : 4096;
     dsdRate_ = static_cast<int64_t>(rate);
     if (rate % kPcmOutRate != 0) {
         return false;
     }
-    const int factorBits = rate / kPcmOutRate; // 32/64/128 位每输出样本
-    factor_ = factorBits / 8;                  // 每输出帧每通道消耗的 DSD 字节
-    framesTotal_ = static_cast<int64_t>(sampleCount) / factorBits;
+    const uint64_t factorBits = rate / kPcmOutRate; // 32/64/128 位每输出样本
+    factor_ = static_cast<int>(factorBits / 8u);     // 每输出帧每通道消耗的 DSD 字节
+    const uint64_t maxFramesByData = static_cast<uint64_t>(dataSize_ / chNum_) / static_cast<uint64_t>(factor_);
+    const uint64_t declaredFrames = sampleCount / factorBits;
+    framesTotal_ = static_cast<int64_t>(std::min<uint64_t>(declaredFrames, maxFramesByData));
     return framesTotal_ > 0;
 }
 
@@ -222,7 +237,6 @@ bool DsdDecoder::parseDff()
     bool haveRate = false;
     bool haveCh = false;
     bool haveData = false;
-    int64_t end = -1;
     for (;;) {
         uint8_t id[4] = {0};
         if (fread(id, 1, 4, file_) != 4) {
@@ -233,7 +247,15 @@ bool DsdDecoder::parseDff()
             break;
         }
         const int64_t payload = ftell(file_);
-        end = payload + static_cast<int64_t>(sz);
+        if (payload < 0) {
+            break;
+        }
+        const uint64_t maxRem = fileSize_ > payload
+                                    ? static_cast<uint64_t>(fileSize_ - payload)
+                                    : static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - payload);
+        if (sz == 0) {
+            break;
+        }
         if (std::memcmp(id, "FS  ", 4) == 0) {
             uint32_t r = 0;
             if (readU32be(&r) != 0) {
@@ -262,18 +284,17 @@ bool DsdDecoder::parseDff()
         } else if (std::memcmp(id, "DSD ", 4) == 0) {
             if (haveRate && haveCh && channels >= 1 && rate % kPcmOutRate == 0) {
                 dataStart_ = payload;
-                dataSize_ = static_cast<int64_t>(sz);
+                dataSize_ = static_cast<int64_t>(std::min<uint64_t>(sz, maxRem));
                 haveData = true;
+                break; // 首个 DSD 数据块即用(后续 DST/ID3 忽略)
             }
         }
-        if (end <= payload) {
-            break; // 非法尺寸防护
+        if (sz > maxRem) {
+            break; // 防有符号溢出与越界跳转
         }
+        const int64_t end = payload + static_cast<int64_t>(sz);
         if (fseek(file_, end, SEEK_SET) != 0) {
             break;
-        }
-        if (haveData) {
-            break; // 首个 DSD 数据块即用(后续 DST/ID3 忽略)
         }
     }
     if (!haveRate || !haveCh || !haveData || channels < 1 || channels > 8) {
@@ -290,7 +311,8 @@ bool DsdDecoder::parseDff()
     const int factorBits = rate / kPcmOutRate;
     factor_ = factorBits / 8;
     const int64_t bytesPerCh = dataSize_ / chNum_;
-    framesTotal_ = bytesPerCh * 8 / factorBits;
+    // bytesPerCh / factor_ 等价于 bytesPerCh * 8 / factorBits,彻底避免 *8 溢出
+    framesTotal_ = bytesPerCh / factor_;
     return framesTotal_ > 0;
 }
 
@@ -302,6 +324,7 @@ void DsdDecoder::close()
     }
     mmap_.close();
     kind_ = DsdContainer::NONE;
+    fileSize_ = 0;
     framesTotal_ = 0;
     framePos_ = 0;
     dataStart_ = 0;
@@ -310,8 +333,15 @@ void DsdDecoder::close()
 
 bool DsdDecoder::readBytesAt(int64_t off, uint8_t *dst, size_t n)
 {
+    if (off < dataStart_ || dataSize_ <= 0) {
+        return false;
+    }
+    const int64_t dataEnd = dataStart_ + dataSize_;
+    if (off >= dataEnd || n > static_cast<size_t>(dataEnd - off)) {
+        return false;
+    }
     if (mmap_.valid()) {
-        if (off < 0 || n > mmap_.size() || static_cast<uint64_t>(off) > mmap_.size() - n) {
+        if (n > mmap_.size() || static_cast<uint64_t>(off) > mmap_.size() - n) {
             return false;
         }
         std::memcpy(dst, mmap_.data() + off, n);
@@ -331,7 +361,7 @@ uint64_t DsdDecoder::countOnesAt(int ch, int64_t bytePos, size_t len)
     const uint8_t *tab = popTab();
     uint64_t ones = 0;
     if (kind_ == DsdContainer::DSF) {
-        // 块交织:文件偏移 = dataStart + (block*chNum + ch) * blockSize + off
+        // 块交织:超出 dataSize_ 或尾帧不足部分按 DSD 静音字节 0x69(每字节 4 个 1)补齐,消除结尾 DC 爆音
         size_t got = 0;
         std::array<uint8_t, 512> buf;
         while (got < len) {
@@ -341,31 +371,57 @@ uint64_t DsdDecoder::countOnesAt(int ch, int64_t bytePos, size_t len)
             size_t take = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(len - got),
                                                                 blockSize_ - off));
             take = std::min(take, buf.size());
-            if (!readBytesAt(dataStart_ + (block * chNum_ + ch) * blockSize_ + off, buf.data(), take)) {
+            const int64_t fileOff = dataStart_ + (block * chNum_ + ch) * blockSize_ + off;
+            const int64_t dataEnd = dataStart_ + dataSize_;
+            if (fileOff >= dataEnd) {
+                ones += static_cast<uint64_t>(len - got) * 4u;
                 break;
             }
-            for (size_t i = 0; i < take; ++i) {
+            const size_t avail = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(take), dataEnd - fileOff));
+            if (!readBytesAt(fileOff, buf.data(), avail)) {
+                ones += static_cast<uint64_t>(len - got) * 4u;
+                break;
+            }
+            for (size_t i = 0; i < avail; ++i) {
                 ones += tab[buf[i]];
             }
-            got += take;
+            got += avail;
+            if (avail < take) {
+                ones += static_cast<uint64_t>(len - got) * 4u;
+                break;
+            }
         }
         return ones;
     }
-    // DFF:字节交织(通道 c 的字节位于跨度内 idx ≡ c mod chNum_)
+    // DFF:字节交织(通道 c 的字节位于跨度内 idx ≡ c mod chNum_),尾部越界部分按每字节 4 个 1 补静音
     std::array<uint8_t, 512> buf;
     const size_t span = len * static_cast<size_t>(chNum_);
     size_t got = 0;
+    size_t chBytesCounted = 0;
+    const int64_t dataEnd = dataStart_ + dataSize_;
     while (got < span) {
-        const size_t take = std::min(span - got, buf.size());
-        if (!readBytesAt(dataStart_ + (bytePos * chNum_) + static_cast<int64_t>(got), buf.data(), take)) {
+        const int64_t fileOff = dataStart_ + (bytePos * chNum_) + static_cast<int64_t>(got);
+        if (fileOff >= dataEnd) {
             break;
         }
-        for (size_t i = 0; i < take; ++i) {
+        const size_t want = std::min(span - got, buf.size());
+        const size_t avail = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(want), dataEnd - fileOff));
+        if (!readBytesAt(fileOff, buf.data(), avail)) {
+            break;
+        }
+        for (size_t i = 0; i < avail; ++i) {
             if ((got + i) % static_cast<size_t>(chNum_) == static_cast<size_t>(ch)) {
                 ones += tab[buf[i]];
+                ++chBytesCounted;
             }
         }
-        got += take;
+        got += avail;
+        if (avail < want) {
+            break;
+        }
+    }
+    if (chBytesCounted < len) {
+        ones += static_cast<uint64_t>(len - chBytesCounted) * 4u;
     }
     return ones;
 }

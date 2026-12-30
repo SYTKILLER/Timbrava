@@ -12,7 +12,18 @@ import { QueueService, } from '../service/QueueService';
 import { RepeatMode } from '../data/Model';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { rpc } from '@kit.IPCKit';
 import BuildProfile from 'BuildProfile';
+
+class CardCallReply implements rpc.Parcelable {
+  marshalling(_dataOut: rpc.MessageSequence): boolean {
+    return true;
+  }
+
+  unmarshalling(_dataIn: rpc.MessageSequence): boolean {
+    return true;
+  }
+}
 
 const DBG_DOMAIN = 0x0001;
 const DBG_TAG = '[Timbrava][DebugCmd]';
@@ -320,6 +331,30 @@ export default class EntryAbility extends UIAbility {
         await runDebugCommands(this.context, params);
       }
     });
+    // 卡片后台播控 call 通道:避免切歌/暂停强拉主应用前台
+    try {
+      this.callee.on('cardCmd', (data: rpc.MessageSequence): rpc.Parcelable => {
+        try {
+          const raw = data.readString();
+          const parsed = JSON.parse(raw) as Record<string, Object>;
+          const cmd = parsed['cardCmd'];
+          if (typeof cmd === 'string' && cmd.length > 0) {
+            PlayerController.get().init(this.context).then((): Promise<void> => {
+              const p: Record<string, Object> = {};
+              p['cardCmd'] = cmd;
+              return runCardCommands(p);
+            }).catch((e: Error): void => {
+              hilog.warn(DOMAIN, TAG, 'card call fail %{public}s', e.message);
+            });
+          }
+        } catch (e) {
+          hilog.warn(DOMAIN, TAG, 'card call parse fail %{public}s', (e as Error).message);
+        }
+        return new CardCallReply();
+      });
+    } catch (e) {
+      hilog.warn(DOMAIN, TAG, 'callee register fail %{public}s', (e as Error).message);
+    }
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -335,6 +370,10 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'Ability onDestroy');
+    try {
+      this.callee.off('cardCmd');
+    } catch (e) {
+    }
   }
 
   // 系统配置变更(深浅色切换/语言):只重算主题覆盖位,不重设 colorMode(否则无限递归)

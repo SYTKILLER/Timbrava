@@ -239,7 +239,7 @@ export struct SelActionBar {
         .fontColor($r('app.color.text_secondary'))
         .maxLines(1)
     }
-    .width('100%')
+    .layoutWeight(1)
     .height(52)
     .justifyContent(FlexAlign.Center)
     .onClick(() => {

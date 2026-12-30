@@ -169,16 +169,25 @@ export struct TagEditorDest {
               this.fGenre = v;
             })
             Row({ space: 10 }) {
-              this.Field($r('app.string.field_year'), this.fYear, (v: string): void => {
-                this.fYear = v;
-              })
+              Column() {
+                this.Field($r('app.string.field_year'), this.fYear, (v: string): void => {
+                  this.fYear = v;
+                })
+              }
+              .layoutWeight(1)
               if (!this.batch) {
-                this.Field($r('app.string.field_track_no'), this.fTrackNo, (v: string): void => {
-                  this.fTrackNo = v;
-                })
-                this.Field($r('app.string.field_disc_no'), this.fDiscNo, (v: string): void => {
-                  this.fDiscNo = v;
-                })
+                Column() {
+                  this.Field($r('app.string.field_track_no'), this.fTrackNo, (v: string): void => {
+                    this.fTrackNo = v;
+                  })
+                }
+                .layoutWeight(1)
+                Column() {
+                  this.Field($r('app.string.field_disc_no'), this.fDiscNo, (v: string): void => {
+                    this.fDiscNo = v;
+                  })
+                }
+                .layoutWeight(1)
               }
             }
             .width('100%')

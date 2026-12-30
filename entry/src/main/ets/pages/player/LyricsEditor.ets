@@ -11,15 +11,19 @@ import { Db } from '../../data/Db';
 import { Song, formatDuration } from '../../data/Model';
 import { extractLyricsFromHead } from '../../data/lyrics/LyricsExtractor';
 import { L } from '../../common/Lang';
+import { openTargetOf } from '../../common/PathUtil';
 
 const TAG = '[Timbrava][LrcEditor]';
 const DOMAIN = 0x0001;
 
 class EditorLine {
+  private static nextId: number = 1;
+  id: number = 0;
   text: string = '';
   timeMs: number = -1; // -1 未打轴
 
-  constructor(text: string, timeMs: number) {
+  constructor(text: string, timeMs: number, id?: number) {
+    this.id = id !== undefined ? id : EditorLine.nextId++;
     this.text = text;
     this.timeMs = timeMs;
   }
@@ -73,10 +77,14 @@ export struct LyricsEditorDest {
     if (text.length === 0 && song !== null) {
       let file: fs.File | null = null;
       try {
-        file = fs.openSync(song.path, fs.OpenMode.READ_ONLY);
-        const buf = new ArrayBuffer(4 * 1024 * 1024);
-        const n = fs.readSync(file.fd, buf);
-        text = extractLyricsFromHead(new Uint8Array(buf, 0, n));
+        file = await fs.open(openTargetOf(song.path), fs.OpenMode.READ_ONLY);
+        const st = await fs.stat(file.fd);
+        const readLen = Math.min(st.size, 4 * 1024 * 1024);
+        if (readLen > 0) {
+          const buf = new ArrayBuffer(readLen);
+          const n = await fs.read(file.fd, buf);
+          text = extractLyricsFromHead(new Uint8Array(buf, 0, n));
+        }
       } catch (e) {
         hilog.warn(DOMAIN, TAG, 'head extract fail %{public}s', (e as Error).message);
       } finally {
@@ -157,22 +165,22 @@ export struct LyricsEditorDest {
   private markLine(i: number): void {
     const pos = Math.round(PlayerController.get().positionMs);
     const next = this.lines.slice();
-    next[i] = new EditorLine(this.lines[i].text, pos);
+    next[i] = new EditorLine(this.lines[i].text, pos, this.lines[i].id);
     this.lines = next;
-    // 打轴后自动播放下一未打轴行提示(不强制)
     hilog.info(DOMAIN, TAG, 'mark line %{public}d -> %{public}dms', i, pos);
   }
 
   private clearLine(i: number): void {
     const next = this.lines.slice();
-    next[i] = new EditorLine(this.lines[i].text, -1);
+    next[i] = new EditorLine(this.lines[i].text, -1, this.lines[i].id);
     this.lines = next;
   }
 
+  // 文本编辑原地更新不触发 ListItem 重建,防止敲字丢失焦点
   private updateText(i: number, t: string): void {
-    const next = this.lines.slice();
-    next[i] = new EditorLine(t, this.lines[i].timeMs);
-    this.lines = next;
+    if (i >= 0 && i < this.lines.length) {
+      this.lines[i].text = t;
+    }
   }
 
   // 排序生成 LRC(未打轴行跳过)
@@ -219,9 +227,18 @@ export struct LyricsEditorDest {
       }
       const enc = new util.TextEncoder();
       const bytes = enc.encodeInto(lrc);
-      const f = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      fs.writeSync(f.fd, bytes.buffer as ArrayBuffer);
-      fs.closeSync(f);
+      let f: fs.File | null = null;
+      try {
+        f = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        fs.writeSync(f.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      } finally {
+        if (f !== null) {
+          try {
+            fs.closeSync(f);
+          } catch (e2) {
+          }
+        }
+      }
       this.getUIContext().getPromptAction().showToast({ message: $r('app.string.lrc_exported') });
       hilog.info(DOMAIN, TAG, 'exported %{public}d bytes', bytes.length);
     } catch (e) {
@@ -331,7 +348,7 @@ export struct LyricsEditorDest {
                 .width('100%')
                 .padding({ left: 16, right: 12, top: 3, bottom: 3 })
               }
-            }, (l: EditorLine, i: number): string => `${i}_${l.timeMs}_${l.text.length}`)
+            }, (l: EditorLine): string => `lrc_${l.id}`)
           }
           .width('100%')
           .layoutWeight(1)

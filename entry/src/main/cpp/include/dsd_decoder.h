@@ -49,6 +49,7 @@ private:
     TrackInfo info_{};
     DsdContainer kind_ = DsdContainer::NONE;
 
+    int64_t fileSize_ = 0;      // 真实文件长度(fstat 边界防溢出/截断)
     int64_t dataStart_ = 0;     // DSD 数据区文件偏移
     int64_t dataSize_ = 0;      // DSD 数据区字节数
     int chNum_ = 2;

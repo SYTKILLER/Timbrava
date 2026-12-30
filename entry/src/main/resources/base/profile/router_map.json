@@ -95,6 +95,22 @@
       "data": {
         "description": "驾驶模式(车机/支架大钮横屏)"
       }
+    },
+    {
+      "name": "LibraryManage",
+      "pageSourceFile": "src/main/ets/pages/library/LibraryManage.ets",
+      "buildFunction": "LibraryManageBuilder",
+      "data": {
+        "description": "曲库管理"
+      }
+    },
+    {
+      "name": "Settings",
+      "pageSourceFile": "src/main/ets/pages/settings/SettingsTab.ets",
+      "buildFunction": "SettingsBuilder",
+      "data": {
+        "description": "设置"
+      }
     }
   ]
 }

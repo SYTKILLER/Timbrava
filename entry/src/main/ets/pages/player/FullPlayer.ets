@@ -136,6 +136,9 @@ struct VizView {
 // 「更多」菜单面板(0.24.0 抽为独立组件):见文件头说明。
 @Component
 struct MoreSheetPanel {
+  @StorageProp('playerVer') @Watch('refreshMirrors') playerVer: number = 0;
+  @StorageProp('libVer') @Watch('refreshMirrors') libVer: number = 0;
+  @StorageProp('sleepVer') @Watch('refreshMirrors') sleepVer: number = 0;
   @State favMirror: boolean = false;
   @State abMirror: string = 'off';
   @State abLabelRes: ResourceStr = 'A-B';
@@ -146,7 +149,7 @@ struct MoreSheetPanel {
   @State sheetExpand: string = '';  // 展开区:'' | 'speed' | 'sleep'
   @State volMirror: number = 100;
   @State spdMirror: number = 1.0;
-  private initialExpand: string = '';
+  initialExpand: string = '';
   onClose: () => void = (): void => {
   };
   onOpenQueue: () => void = (): void => {
@@ -282,18 +285,27 @@ struct MoreSheetPanel {
     }
   }
 
-  // 开关行置位;桌面歌词失败(权限/设备)经 toggleDesktopLyrics 内 toast
+  // 开关行置位;桌面歌词失败(权限/设备)时回滚开关态
   private applyRowToggle(kind: string, on: boolean): void {
     if (kind === 'skip') {
       PlayerController.get().setSkipSilenceOn(on);
+      this.syncToggleMirror(kind, on);
     } else if (kind === 'viz') {
       PlayerController.get().setVizEnabled(on);
+      this.syncToggleMirror(kind, on);
     } else if (kind === 'wave') {
       SettingsService.get().setWaveEnabled(on); // token 同步驱动播放页波形区整区卸载/补载
-    } else if (kind === 'lyrics' && on !== DesktopLyricsService.get().isOn()) {
-      this.toggleDesktopLyrics();
+      this.syncToggleMirror(kind, on);
+    } else if (kind === 'lyrics') {
+      if (on !== DesktopLyricsService.get().isOn()) {
+        this.lyricsMirror = on;
+        this.toggleDesktopLyrics().finally((): void => {
+          this.lyricsMirror = DesktopLyricsService.get().isOn();
+        });
+      } else {
+        this.lyricsMirror = DesktopLyricsService.get().isOn();
+      }
     }
-    this.syncToggleMirror(kind, on);
   }
 
   @Builder
@@ -703,7 +715,8 @@ export struct FullPlayerDest {
   }
 
   onLibChanged(): void {
-    this.favMirror = this.hasSong && LibraryStore.get().isFavorite((PlayerController.get().currentSong as Song).id);
+    const s = PlayerController.get().currentSong;
+    this.favMirror = s !== null && LibraryStore.get().isFavorite(s.id);
   }
 
   // ===== 双击封面收藏 + 手势引导(0.20.0) =====
@@ -830,6 +843,8 @@ export struct FullPlayerDest {
     if (this.srFor === key) {
       return;
     }
+    // 切曲先卸载旧 PixelMap 引用,配合 CoverSuperRes 安全释放旧原生位图内存
+    this.srPm = null;
     this.srFor = key;
     CoverSuperRes.get().superRes(key, s.artPath).then((pm: image.PixelMap | null): void => {
       if (this.srFor === key) {
@@ -1477,25 +1492,24 @@ export struct FullPlayerDest {
         })
       }
 
-      // 信息 + 引擎徽章(0.22.0 抽 PlayerMeta 三形态共用;镜像链路不变)
-      this.PlayerMeta()
+      // 悬停态已在下半屏渲染 PlayerMeta/PlayerProgress/PlayerControls,非悬停态才在此渲染避免双控与共享 waveCtx 互盖
+      if (!this.foldHover) {
+        // 信息 + 引擎徽章(0.22.0 抽 PlayerMeta 三形态共用;镜像链路不变)
+        this.PlayerMeta()
 
-      // 频谱可视化(0.18.0):开关开 + 无损引擎 + 有曲目时显示;0.22.0 悬停态隐藏(下半屏空间有限)
-      // 0.25.0:右上角 × 直关钮移除(遮挡频谱末端频段,开关收口「更多」菜单);vizPref 经
-      // @StorageProp 注册依赖,菜单里关掉即整区卸载(此前仅停帧,频谱冻在最后一帧)
-      // 0.25.1:引擎侧条件改读 vizEngineOk 镜像——vizNow() 直读普通字段不被追踪,切歌/换引擎
-      // 不重估致频谱区不挂载/不卸载(mp3 起播再切无损实证)
-      if (!this.foldHover && this.vizPref && this.vizEngineOk) {
-        VizView()
-          .width('100%')
-          .padding({ left: 28, right: 20, top: 6, bottom: 2 })
+        // 频谱可视化(0.18.0):开关开 + 无损引擎 + 有曲目时显示;0.22.0 悬停态隐藏(下半屏空间有限)
+        if (this.vizPref && this.vizEngineOk) {
+          VizView()
+            .width('100%')
+            .padding({ left: 28, right: 20, top: 6, bottom: 2 })
+        }
+
+        // 进度条(0.22.0 抽 PlayerProgress 三形态共用;波形条前置逻辑不变)
+        this.PlayerProgress()
+
+        // 控制区(0.22.0 抽 PlayerControls 三形态共用):播放模式(左) | 上一曲/播放暂停(动画)/下一曲 | 队列(右)
+        this.PlayerControls()
       }
-
-      // 进度条(0.22.0 抽 PlayerProgress 三形态共用;波形条前置逻辑不变)
-      this.PlayerProgress()
-
-      // 控制区(0.22.0 抽 PlayerControls 三形态共用):播放模式(左) | 上一曲/播放暂停(动画)/下一曲 | 队列(右)
-      this.PlayerControls()
 
       // 底部导航条避让(≥28vp)
       Blank().height(Math.max(this.bottomSafe, 28) + 8)

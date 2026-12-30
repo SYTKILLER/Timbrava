@@ -113,7 +113,10 @@ export struct EqualizerDest {
   private importCtrl: CustomDialogController | null = null;
   private pathStack: NavPathStack | null = null;
 
+  private disposed: boolean = false;
+
   aboutToAppear(): void {
+    this.disposed = false;
     this.reloadBands();
     this.reloadSaved();
     this.resolveOrientation();
@@ -121,6 +124,7 @@ export struct EqualizerDest {
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     this.unwatchDisplay();
     // 离页还原跟随系统(不锁定竖屏,尊重系统自动旋转设置)
     if (this.winRef !== null) {
@@ -143,15 +147,29 @@ export struct EqualizerDest {
     }
   }
 
-  // 手动切换横/竖屏(竖→横锁定横屏;横→竖)
+  // 手动切换横/竖屏(竖→横锁定横屏;横→竖;离开页面后不锁方向)
   private async toggleOrientation(): Promise<void> {
     try {
       if (this.winRef === null) {
         const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
-        this.winRef = await window.getLastWindow(ctx);
+        const win = await window.getLastWindow(ctx);
+        if (this.disposed) {
+          win.setPreferredOrientation(window.Orientation.UNSPECIFIED).catch((): void => {
+          });
+          return;
+        }
+        this.winRef = win;
+      }
+      if (this.disposed) {
+        return;
       }
       const target = this.isLandscape ? window.Orientation.PORTRAIT : window.Orientation.LANDSCAPE;
       await this.winRef.setPreferredOrientation(target);
+      if (this.disposed) {
+        this.winRef.setPreferredOrientation(window.Orientation.UNSPECIFIED).catch((): void => {
+        });
+        return;
+      }
       this.isLandscape = !this.isLandscape;
       hilog.info(DOMAIN, TAG, 'orientation -> %{public}s', this.isLandscape ? 'landscape' : 'portrait');
     } catch (e) {

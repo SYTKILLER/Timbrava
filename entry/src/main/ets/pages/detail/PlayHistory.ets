@@ -73,8 +73,8 @@ export struct PlayHistoryDest {
         break;
       }
     }
-    QueueService.get().setQueueNow(songs, start, tab === 0 ? $r('app.string.history_recent').toString()
-      : $r('app.string.history_most').toString());
+    QueueService.get().setQueueNow(songs, start, tab === 0 ? L($r('app.string.history_recent'))
+      : L($r('app.string.history_most')));
     PlayerController.get().playQueueIndex(QueueService.get().locateCurrent());
     hilog.info(DOMAIN, TAG, 'play from history tab=%{public}d song=%{public}d', tab, songId);
   }
@@ -241,13 +241,13 @@ export struct PlayHistoryDest {
             ForEach(Array.from({ length: BAR_DAYS }, (_v: undefined, i: number) => i), (i: number) => {
               Column() {
                 Column()
-                  .layoutWeight(1)
+                  .height(this.barHeight(i))
                   .width('100%')
                   .borderRadius({ topLeft: 3, topRight: 3 })
                   .backgroundColor($r('app.color.accent'))
                   .opacity(this.barOpacity(i))
               }
-              .width('100%')
+              .layoutWeight(1)
               .height(72)
               .justifyContent(FlexAlign.End)
             }, (i: number): string => `bd_${i}`)
@@ -282,13 +282,13 @@ export struct PlayHistoryDest {
             ForEach(Array.from({ length: WEEK_BARS }, (_v: undefined, i: number) => i), (i: number) => {
               Column() {
                 Column()
-                  .layoutWeight(1)
+                  .height(this.weekHeight(i))
                   .width('100%')
                   .borderRadius({ topLeft: 3, topRight: 3 })
                   .backgroundColor($r('app.color.accent'))
                   .opacity(this.weekOpacity(i))
               }
-              .width('100%')
+              .layoutWeight(1)
               .height(72)
               .justifyContent(FlexAlign.End)
             }, (i: number): string => `wb_${i}`)
@@ -400,6 +400,19 @@ export struct PlayHistoryDest {
     return 0.25 + 0.75 * Math.min(1, ms / Math.max(1, maxMs));
   }
 
+  private barHeight(i: number): number {
+    const day = this.todayIdx() - (BAR_DAYS - 1) + i;
+    const ms = this.dayMs(day);
+    let maxMs = 0;
+    for (let k = 0; k < BAR_DAYS; k++) {
+      maxMs = Math.max(maxMs, this.dayMs(this.todayIdx() - (BAR_DAYS - 1) + k));
+    }
+    if (ms <= 0 || maxMs <= 0) {
+      return 4;
+    }
+    return Math.max(6, Math.round(72 * (ms / maxMs)));
+  }
+
   private barOpacity(i: number): number {
     const day = this.todayIdx() - (BAR_DAYS - 1) + i;
     const ms = this.dayMs(day);
@@ -432,6 +445,18 @@ export struct PlayHistoryDest {
       s += this.dayMs(d);
     }
     return s;
+  }
+
+  private weekHeight(i: number): number {
+    const ms = this.weekSum(i);
+    let maxMs = 0;
+    for (let w = 0; w < WEEK_BARS; w++) {
+      maxMs = Math.max(maxMs, this.weekSum(w));
+    }
+    if (ms <= 0 || maxMs <= 0) {
+      return 4;
+    }
+    return Math.max(6, Math.round(72 * (ms / maxMs)));
   }
 
   private weekOpacity(i: number): number {

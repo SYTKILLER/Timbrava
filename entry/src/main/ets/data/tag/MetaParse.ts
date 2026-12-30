@@ -336,6 +336,9 @@ function parseVorbisComments(vc: Uint8Array, meta: SongMeta): void {
       return;
     }
     let p = u32le(vc, 0) + 4; // vendor
+    if (p + 4 > vc.length) {
+      return;
+    }
     const count = Math.min(u32le(vc, p), 256);
     p += 4;
     for (let i = 0; i < count && p + 4 <= vc.length; i++) {
@@ -704,23 +707,24 @@ function parseApe(head: ReadAt, size: number, tail: ReadAt, fileSize: number, me
   }
   meta.codec = 'ape';
   const version = u16le(h, 4);
-  if (version >= 3980 && h.length >= 76) {
-    // descriptor: nDescriptorBytes@8
+  if (version >= 3980 && h.length >= 52) {
+    // APE_DESCRIPTOR: nDescriptorBytes@8(已含 'MAC '(4)+nVersion(2)+pad(2)),紧随其后即 APE_HEADER(24B)
     const descBytes = u32le(h, 8);
-    const headerStart = 8 + descBytes;
-    const hd = clampRead(head, size, headerStart, 44);
-    if (hd.length >= 44) {
-      // header: [0-3]'MAC ' [4-5]version [6-7]skip [8-11]blocksPerFrame [12-15]finalBlocks [16-19]totalFrames
-      // [20-21]bits [22-23]channels [24-27]sampleRate
-      const blocksPerFrame = u32le(hd, 8);
-      const finalBlocks = u32le(hd, 12);
-      const totalFrames = u32le(hd, 16);
-      meta.bitDepth = u16le(hd, 20);
-      meta.channels = u16le(hd, 22);
-      meta.sampleRate = u32le(hd, 24);
-      if (blocksPerFrame > 0 && meta.sampleRate > 0 && totalFrames > 0) {
-        const blocks = (totalFrames - 1) * blocksPerFrame + finalBlocks;
-        meta.durationMs = Math.round(blocks * 1000 / meta.sampleRate);
+    if (descBytes >= 52 && descBytes + 24 <= size) {
+      const hd = clampRead(head, size, descBytes, 24);
+      if (hd.length >= 24) {
+        // APE_HEADER: [0-1]compressionLevel [2-3]formatFlags [4-7]blocksPerFrame [8-11]finalBlocks
+        // [12-15]totalFrames [16-17]bitsPerSample [18-19]channels [20-23]sampleRate
+        const blocksPerFrame = u32le(hd, 4);
+        const finalBlocks = u32le(hd, 8);
+        const totalFrames = u32le(hd, 12);
+        meta.bitDepth = u16le(hd, 16);
+        meta.channels = u16le(hd, 18);
+        meta.sampleRate = u32le(hd, 20);
+        if (blocksPerFrame > 0 && meta.sampleRate > 0 && totalFrames > 0) {
+          const blocks = (totalFrames - 1) * blocksPerFrame + finalBlocks;
+          meta.durationMs = Math.round(blocks * 1000 / meta.sampleRate);
+        }
       }
     }
   } else if (version >= 3900 && h.length >= 34) {
@@ -735,11 +739,37 @@ function parseApe(head: ReadAt, size: number, tail: ReadAt, fileSize: number, me
       meta.durationMs = Math.round(blocks * 1000 / meta.sampleRate);
     }
   }
-  // APEv2 标签(尾部)
-  const tailZone = clampRead(tail, size, Math.max(0, size - 128 * 1024), 128 * 1024);
+  // APEv2 标签(尾部):反向命中 footer 时条目位于 footer 之前
+  const zoneStart = Math.max(0, size - 128 * 1024);
+  const tailZone = clampRead(tail, size, zoneStart, 128 * 1024);
   const tagOff = findApeTag(tailZone);
-  if (tagOff >= 0) {
-    parseApeTag(tailZone.subarray(tagOff), meta);
+  if (tagOff >= 0 && tagOff + 32 <= tailZone.length) {
+    const tagSize = u32le(tailZone, tagOff + 12);
+    const count = Math.min(u32le(tailZone, tagOff + 16), 512);
+    const flags = u32le(tailZone, tagOff + 20);
+    const isHeader = (flags & 0x20000000) !== 0;
+    const itemsBytes = tagSize >= 32 ? Math.min(tagSize - 32, 2 * 1024 * 1024) : 0;
+    if (itemsBytes > 0 && count > 0) {
+      let itemsBuf: Uint8Array | null = null;
+      if (isHeader) {
+        if (tagOff + 32 + itemsBytes <= tailZone.length) {
+          itemsBuf = tailZone.subarray(tagOff + 32, tagOff + 32 + itemsBytes);
+        }
+      } else {
+        // footer:条目位于 [tagOff - itemsBytes, tagOff)
+        if (tagOff >= itemsBytes) {
+          itemsBuf = tailZone.subarray(tagOff - itemsBytes, tagOff);
+        } else {
+          const fileItemsStart = zoneStart + tagOff - itemsBytes;
+          if (fileItemsStart >= 0) {
+            itemsBuf = clampRead(tail, size, fileItemsStart, itemsBytes);
+          }
+        }
+      }
+      if (itemsBuf !== null) {
+        parseApeTagItems(itemsBuf, count, meta);
+      }
+    }
   }
   setBitrate(meta, fileSize);
 }
@@ -754,26 +784,26 @@ function findApeTag(zone: Uint8Array): number {
   return -1;
 }
 
-function parseApeTag(tag: Uint8Array, meta: SongMeta): void {
+function parseApeTagItems(items: Uint8Array, count: number, meta: SongMeta): void {
   try {
-    const tagSize = u32le(tag, 12);
-    const count = Math.min(u32le(tag, 16), 512);
-    let p = 32;
-    const itemsEnd = Math.min(tagSize - 32, tag.length);
-    for (let i = 0; i < count && p + 8 < itemsEnd; i++) {
-      const valLen = u32le(tag, p);
+    let p = 0;
+    for (let i = 0; i < count && p + 8 < items.length; i++) {
+      const valLen = u32le(items, p);
       p += 4;
       p += 4; // flags
       let e = p;
-      while (e < itemsEnd && tag[e] !== 0) {
+      while (e < items.length && items[e] !== 0) {
         e++;
       }
-      const key = ascii(tag, p, e - p).toUpperCase();
-      p = e + 1;
-      if (p + valLen > tag.length) {
+      if (e >= items.length) {
         break;
       }
-      const val = utf8Decode(tag.subarray(p, p + valLen));
+      const key = ascii(items, p, e - p).toUpperCase();
+      p = e + 1;
+      if (p + valLen > items.length) {
+        break;
+      }
+      const val = utf8Decode(items.subarray(p, p + valLen));
       p += valLen;
       applyVorbisField(key === 'TRACK' ? 'TRACKNUMBER' : key, val, meta);
     }

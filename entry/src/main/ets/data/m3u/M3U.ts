@@ -57,18 +57,25 @@ export function parseM3U(text: string): M3UEntry[] {
   return out;
 }
 
+function sanitizeLine(s: string): string {
+  return s.replace(/[\r\n]+/g, ' ').trim();
+}
+
 // 生成 M3U 文本:#EXTM3U + #PLAYLIST:title + 每首 #EXTINF:秒,artist - title + 路径
 export function buildM3U(title: string, items: M3UEntry[]): string {
   const lines: string[] = [];
   lines.push('#EXTM3U');
-  if (title.length > 0) {
-    lines.push(`#PLAYLIST:${title}`);
+  const safeTitle = sanitizeLine(title);
+  if (safeTitle.length > 0) {
+    lines.push(`#PLAYLIST:${safeTitle}`);
   }
   for (const it of items) {
     const sec = Math.round(it.durationMs / MS_PER_SEC);
-    const label = it.artist.length > 0 ? `${it.artist} - ${it.title}` : it.title;
+    const artist = sanitizeLine(it.artist);
+    const track = sanitizeLine(it.title);
+    const label = artist.length > 0 ? `${artist} - ${track}` : track;
     lines.push(`#EXTINF:${sec},${label}`);
-    lines.push(it.path);
+    lines.push(it.path.replace(/[\r\n]+/g, ''));
   }
   return lines.join('\n') + '\n';
 }

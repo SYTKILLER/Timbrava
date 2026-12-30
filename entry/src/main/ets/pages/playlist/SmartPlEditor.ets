@@ -185,6 +185,8 @@ export struct SmartPlEditorDest {
   @StorageProp('bottomSafeVp') bottomSafeVp: number = 28;
   @State name: string = '';
   @State rules: SmartRule[] = [];
+  private ruleIds: number[] = [];
+  private nextRuleId: number = 1;
   @State sortBy: string = 'added';
   @State limitText: string = '0';
   @State sortIdx: number = 0;
@@ -201,6 +203,7 @@ export struct SmartPlEditorDest {
         return;
       }
       this.name = full.name;
+      this.ruleIds = full.rules.map((): number => this.nextRuleId++);
       this.rules = full.rules;
       this.sortBy = full.sortBy;
       this.sortIdx = Math.max(0, SORT_KEYS.indexOf(full.sortBy));
@@ -219,10 +222,12 @@ export struct SmartPlEditorDest {
   }
 
   private addRule(): void {
+    this.ruleIds.push(this.nextRuleId++);
     this.rules = this.rules.concat([SmartRule.of('genre')]);
   }
 
   private removeRule(i: number): void {
+    this.ruleIds.splice(i, 1);
     const next = this.rules.slice();
     next.splice(i, 1);
     this.rules = next;
@@ -289,6 +294,9 @@ export struct SmartPlEditorDest {
             .fontColor($r('app.color.text_primary'))
             .placeholderColor($r('app.color.text_secondary'))
             .maxLines(1)
+            .onChange((v: string): void => {
+              this.name = v;
+            })
 
           // 规则行列表
           Column({ space: 8 }) {
@@ -304,7 +312,7 @@ export struct SmartPlEditorDest {
                   this.ruleChanged(i, f, v, n);
                 }
               })
-            }, (r: SmartRule, i: number): string => `sr_${i}_${r.field}`)
+            }, (_r: SmartRule, i: number): string => `sr_${this.ruleIds[i] ?? i}`)
             if (this.rules.length === 0) {
               Text($r('app.string.sm_no_rule_hint'))
                 .fontSize(12)

@@ -80,40 +80,36 @@ export class QueueService {
   }
 
   async listQueues(): Promise<QueueBrief[]> {
-    const out: QueueBrief[] = [];
     const db = Db.get();
     if (!db.ready()) {
-      return out;
-    }
-    const st = db.storeOrNull();
-    if (st === null) {
-      return out;
+      return [];
     }
     try {
-      const rs = await st.querySql('SELECT id, title, created_at FROM queues ORDER BY created_at DESC');
-      while (rs.goToNextRow()) {
-        const id = rs.getString(0);
-        const title = rs.getString(1);
-        const createdAt = rs.getLong(2);
-        const rs2 = await st.querySql('SELECT COUNT(*) FROM queue_items WHERE queue_id = ?', [id]);
-        let n = 0;
-        if (rs2.goToFirstRow()) {
-          n = rs2.getLong(0);
-        }
-        rs2.close();
-        const brief = new QueueBrief();
-        brief.id = id;
-        brief.title = title.length > 0 ? title : L($r('app.string.queue_unnamed'));
-        brief.songCount = n;
-        brief.isActive = id === QUEUE_ID;
-        brief.createdAt = createdAt;
-        out.push(brief);
-      }
-      rs.close();
+      return await db.withResultSet(
+        'SELECT q.id, q.title, q.created_at, COUNT(qi.song_id) AS cnt FROM queues q ' +
+        'LEFT JOIN queue_items qi ON qi.queue_id = q.id GROUP BY q.id ORDER BY q.created_at DESC',
+        [],
+        (rs: relationalStore.ResultSet): QueueBrief[] => {
+          const out: QueueBrief[] = [];
+          while (rs.goToNextRow()) {
+            const id = rs.getString(0);
+            const title = rs.getString(1);
+            const createdAt = rs.getLong(2);
+            const n = rs.getLong(3);
+            const brief = new QueueBrief();
+            brief.id = id;
+            brief.title = title.length > 0 ? title : L($r('app.string.queue_unnamed'));
+            brief.songCount = n;
+            brief.isActive = id === QUEUE_ID;
+            brief.createdAt = createdAt;
+            out.push(brief);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.warn(DOMAIN, TAG, 'listQueues fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   // 以当前活动队列内容创建新队列(命名)

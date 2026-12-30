@@ -1,10 +1,10 @@
-// 歌单仓库:独立连接打开 timbrava.db(playlists / playlist_songs),并提供智能列表查询。
-// P1 说明:与 Db.ets 各持一条连接(多连接读写在本场景可接受);方法内避免长事务。
+// 歌单仓库:共享 Db.ets 单一 RdbStore 连接(避免双连接 SQLITE_BUSY 与列映射漂移)。
 // 变更后通过 AppStorage 'libVer' 广播刷新(歌单页 @StorageProp('libVer') 订阅)。
 import { relationalStore } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Song } from './Model';
+import { Db } from './Db';
 
 const TAG = '[Timbrava][PlaylistRepo]';
 const DOMAIN = 0x0001;
@@ -114,50 +114,16 @@ export class PlaylistRepo {
     return PlaylistRepo.instance;
   }
 
-  private store: relationalStore.RdbStore | null = null;
-
-  // 与 Db.ets 同款列清单(仅供 rowToSong 映射读取;不 import Db 的私有成员)
-  private static readonly SONG_COLS: string = 'id, path, file_size, mtime, title, artist, album, album_artist, genre, year, ' +
-    'track_no, disc_no, duration_ms, sample_rate, bit_depth, channels, bitrate_kbps, codec, ' +
-    'cue_start_ms, cue_end_ms, art_path, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak';
-
-  // 打开同一 DB 文件;幂等(已初始化直接返回)
+  // 共享 Db 单一连接;幂等
   async init(context: common.Context): Promise<void> {
-    if (this.store !== null) {
-      return;
+    if (!Db.get().ready()) {
+      await Db.get().init(context);
     }
-    const cfg: relationalStore.StoreConfig = {
-      name: 'timbrava.db',
-      securityLevel: relationalStore.SecurityLevel.S1
-    };
-    try {
-      this.store = await relationalStore.getRdbStore(context, cfg);
-      // 防御性建表(与 Db.ets 定义一致,幂等;正常路径下 Db 已建好)
-      await this.store.executeSql(
-        `CREATE TABLE IF NOT EXISTS playlists(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
-        created_at INTEGER DEFAULT 0, sort INTEGER DEFAULT 0)`);
-      await this.store.executeSql(
-        `CREATE TABLE IF NOT EXISTS playlist_songs(
-        playlist_id INTEGER NOT NULL, song_id INTEGER NOT NULL, position INTEGER NOT NULL,
-        UNIQUE(playlist_id, position))`);
-      await this.store.executeSql(
-        `CREATE TABLE IF NOT EXISTS smart_playlists(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
-        rules TEXT NOT NULL DEFAULT '[]', sort_by TEXT DEFAULT 'added',
-        limit_n INTEGER DEFAULT 0, created_at INTEGER DEFAULT 0)`);
-      hilog.info(DOMAIN, TAG, 'init ok');
-    } catch (e) {
-      hilog.error(DOMAIN, TAG, 'init fail %{public}s', (e as Error).message);
-      throw e as Error;
-    }
+    hilog.info(DOMAIN, TAG, 'init ok (shared Db store)');
   }
 
   private storeOrThrow(): relationalStore.RdbStore {
-    if (this.store === null) {
-      throw new Error('PlaylistRepo not initialized');
-    }
-    return this.store;
+    return Db.get().storeOrThrow();
   }
 
   // 变更广播:复用 libVer 作为统一刷新信号
@@ -165,48 +131,63 @@ export class PlaylistRepo {
     AppStorage.setOrCreate('libVer', (AppStorage.get<number>('libVer') ?? 0) + 1);
   }
 
-  private static rowToSong(rs: relationalStore.ResultSet): Song {
-    const o: Record<string, Object | null> = {};
-    const cols = PlaylistRepo.SONG_COLS.split(', ');
-    for (const c of cols) {
-      const idx = rs.getColumnIndex(c);
-      const type = rs.getColumnTypeSync(idx);
-      if (type === relationalStore.ColumnType.TEXT) {
-        o[c] = rs.getString(idx);
-      } else if (type === relationalStore.ColumnType.REAL) {
-        o[c] = rs.getDouble(idx);
-      } else if (type === relationalStore.ColumnType.NULL) {
-        o[c] = null;
-      } else {
-        o[c] = rs.getLong(idx);
-      }
-    }
-    return Song.fromJson(o);
-  }
-
   // ============ 歌单 CRUD ============
 
   async listPlaylists(): Promise<PlaylistInfo[]> {
-    const out: PlaylistInfo[] = [];
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(
+      return await Db.get().withResultSet(
         `SELECT p.id, p.name, p.created_at,
           (SELECT COUNT(*) FROM playlist_songs ps WHERE ps.playlist_id = p.id) AS song_count
-         FROM playlists p ORDER BY p.sort ASC, p.id ASC`);
-      while (rs.goToNextRow()) {
-        const info = new PlaylistInfo();
-        info.id = rs.getLong(rs.getColumnIndex('id'));
-        info.name = rs.getString(rs.getColumnIndex('name'));
-        info.createdAt = rs.getLong(rs.getColumnIndex('created_at'));
-        info.songCount = rs.getLong(rs.getColumnIndex('song_count'));
-        out.push(info);
-      }
-      rs.close();
+         FROM playlists p ORDER BY p.sort ASC, p.id ASC`,
+        [],
+        (rs: relationalStore.ResultSet): PlaylistInfo[] => {
+          const out: PlaylistInfo[] = [];
+          while (rs.goToNextRow()) {
+            const info = new PlaylistInfo();
+            info.id = rs.getLong(rs.getColumnIndex('id'));
+            info.name = rs.getString(rs.getColumnIndex('name'));
+            info.createdAt = rs.getLong(rs.getColumnIndex('created_at'));
+            info.songCount = rs.getLong(rs.getColumnIndex('song_count'));
+            out.push(info);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'listPlaylists fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
+  }
+
+  async findPlaylistIdByName(name: string): Promise<number> {
+    const trimmed = name.trim();
+    if (trimmed.length === 0) {
+      return -1;
+    }
+    try {
+      return await Db.get().withResultSet('SELECT id FROM playlists WHERE name = ? LIMIT 1', [trimmed],
+        (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(0) : -1);
+    } catch (e) {
+      return -1;
+    }
+  }
+
+  // 事务内创建或查找重名歌单(供 BackupService.restore 在外层事务内安全复用)
+  async createPlaylistCore(st: relationalStore.RdbStore, name: string): Promise<number> {
+    const trimmed = name.trim();
+    if (trimmed.length === 0) {
+      return -1;
+    }
+    const existing = await Db.get().withResultSet('SELECT id FROM playlists WHERE name = ? LIMIT 1', [trimmed],
+      (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(0) : -1);
+    if (existing > 0) {
+      return -1;
+    }
+    const maxSort = await Db.get().withResultSet('SELECT COALESCE(MAX(sort), 0) AS ms FROM playlists', [],
+      (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(rs.getColumnIndex('ms')) : 0);
+    const bucket: relationalStore.ValuesBucket = {
+      'name': trimmed, 'created_at': Date.now(), 'sort': maxSort + 1
+    };
+    return st.insert('playlists', bucket);
   }
 
   // 重名(或空名)返回 -1
@@ -216,25 +197,13 @@ export class PlaylistRepo {
       return -1;
     }
     try {
-      const st = this.storeOrThrow();
-      const dup = await st.querySql('SELECT id FROM playlists WHERE name = ?', [trimmed]);
-      const exists = dup.goToFirstRow();
-      dup.close();
-      if (exists) {
-        return -1;
+      const rowId = await Db.get().runInTransaction(async (st: relationalStore.RdbStore): Promise<number> => {
+        return this.createPlaylistCore(st, trimmed);
+      });
+      if (rowId > 0) {
+        this.bump();
+        hilog.info(DOMAIN, TAG, 'created %{public}s id=%{public}d', trimmed, rowId);
       }
-      const sortRs = await st.querySql('SELECT COALESCE(MAX(sort), 0) AS ms FROM playlists');
-      let maxSort = 0;
-      if (sortRs.goToFirstRow()) {
-        maxSort = sortRs.getLong(sortRs.getColumnIndex('ms'));
-      }
-      sortRs.close();
-      const bucket: relationalStore.ValuesBucket = {
-        'name': trimmed, 'created_at': Date.now(), 'sort': maxSort + 1
-      };
-      const rowId = await st.insert('playlists', bucket);
-      this.bump();
-      hilog.info(DOMAIN, TAG, 'created %{public}s id=%{public}d', trimmed, rowId);
       return rowId;
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'createPlaylist fail %{public}s', (e as Error).message);
@@ -242,12 +211,13 @@ export class PlaylistRepo {
     }
   }
 
-  // 级联删除 playlist_songs
+  // 级联删除 playlist_songs(事务保护)
   async deletePlaylist(id: number): Promise<void> {
     try {
-      const st = this.storeOrThrow();
-      await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ?', [id]);
-      await st.executeSql('DELETE FROM playlists WHERE id = ?', [id]);
+      await Db.get().runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ?', [id]);
+        await st.executeSql('DELETE FROM playlists WHERE id = ?', [id]);
+      });
       this.bump();
       hilog.info(DOMAIN, TAG, 'deleted playlist %{public}d', id);
     } catch (e) {
@@ -262,13 +232,12 @@ export class PlaylistRepo {
       return false;
     }
     try {
-      const st = this.storeOrThrow();
-      const dup = await st.querySql('SELECT id FROM playlists WHERE name = ? AND id != ?', [trimmed, id]);
-      const exists = dup.goToFirstRow();
-      dup.close();
+      const exists = await Db.get().withResultSet('SELECT id FROM playlists WHERE name = ? AND id != ?', [trimmed, id],
+        (rs: relationalStore.ResultSet): boolean => rs.goToFirstRow());
       if (exists) {
         return false;
       }
+      const st = this.storeOrThrow();
       const pred = new relationalStore.RdbPredicates('playlists');
       pred.equalTo('id', id);
       const bucket: relationalStore.ValuesBucket = { 'name': trimmed };
@@ -285,42 +254,66 @@ export class PlaylistRepo {
 
   // ============ 歌单内歌曲 ============
 
-  // 追加到尾部(position = max + 1..)
+  async addSongsCore(st: relationalStore.RdbStore, playlistId: number, songIds: number[], dedup: boolean = false): Promise<void> {
+    if (playlistId <= 0 || songIds.length === 0) {
+      return;
+    }
+    const maxPos = await Db.get().withResultSet(
+      'SELECT COALESCE(MAX(position), -1) AS mp FROM playlist_songs WHERE playlist_id = ?', [playlistId],
+      (rs: relationalStore.ResultSet): number => rs.goToFirstRow() ? rs.getLong(rs.getColumnIndex('mp')) : -1);
+    const existingIds = dedup ? await Db.get().withResultSet(
+      'SELECT song_id FROM playlist_songs WHERE playlist_id = ?', [playlistId],
+      (rs: relationalStore.ResultSet): Set<number> => {
+        const s = new Set<number>();
+        while (rs.goToNextRow()) {
+          s.add(rs.getLong(0));
+        }
+        return s;
+      }) : new Set<number>();
+    let pos = maxPos;
+    for (const sid of songIds) {
+      if (dedup && existingIds.has(sid)) {
+        continue;
+      }
+      pos += 1;
+      const bucket: relationalStore.ValuesBucket = {
+        'playlist_id': playlistId, 'song_id': sid, 'position': pos
+      };
+      await st.insert('playlist_songs', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+      if (dedup) {
+        existingIds.add(sid);
+      }
+    }
+  }
+
+  // 追加到尾部(position = max + 1..;拦截 playlistId <= 0 + 事务保护)
   async addSongs(playlistId: number, songIds: number[]): Promise<void> {
-    if (songIds.length === 0) {
+    if (playlistId <= 0 || songIds.length === 0) {
       return;
     }
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(
-        'SELECT COALESCE(MAX(position), -1) AS mp FROM playlist_songs WHERE playlist_id = ?', [playlistId]);
-      let maxPos = -1;
-      if (rs.goToFirstRow()) {
-        maxPos = rs.getLong(rs.getColumnIndex('mp'));
-      }
-      rs.close();
-      let pos = maxPos;
-      for (const sid of songIds) {
-        pos += 1;
-        const bucket: relationalStore.ValuesBucket = {
-          'playlist_id': playlistId, 'song_id': sid, 'position': pos
-        };
-        await st.insert('playlist_songs', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
-      }
+      await Db.get().runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        await this.addSongsCore(st, playlistId, songIds, false);
+      });
       this.bump();
-      hilog.info(DOMAIN, TAG, 'addSongs pl=%{public}d n=%{public}d from=%{public}d', playlistId, songIds.length, maxPos + 1);
+      hilog.info(DOMAIN, TAG, 'addSongs pl=%{public}d n=%{public}d', playlistId, songIds.length);
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'addSongs fail %{public}s', (e as Error).message);
     }
   }
 
-  // 移除指定位置,后续 position 前移
+  // 移除指定位置,后续 position 前移(事务 + 负偏置两段更新,避免 SQLite 行访问序触发 UNIQUE 冲突)
   async removeSongAt(playlistId: number, position: number): Promise<void> {
     try {
-      const st = this.storeOrThrow();
-      await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ? AND position = ?', [playlistId, position]);
-      await st.executeSql(
-        'UPDATE playlist_songs SET position = position - 1 WHERE playlist_id = ? AND position > ?', [playlistId, position]);
+      await Db.get().runInTransaction(async (st: relationalStore.RdbStore): Promise<void> => {
+        await st.executeSql('DELETE FROM playlist_songs WHERE playlist_id = ? AND position = ?', [playlistId, position]);
+        await st.executeSql(
+          'UPDATE playlist_songs SET position = -(position + 1000000) WHERE playlist_id = ? AND position > ?',
+          [playlistId, position]);
+        await st.executeSql(
+          'UPDATE playlist_songs SET position = (-position) - 1000001 WHERE playlist_id = ? AND position < 0',
+          [playlistId]);
+      });
       this.bump();
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'removeSongAt fail %{public}s', (e as Error).message);
@@ -329,63 +322,65 @@ export class PlaylistRepo {
 
   // JOIN songs 表按 position 排序
   async getPlaylistSongs(playlistId: number): Promise<Song[]> {
-    const out: Song[] = [];
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(
+      return await Db.get().withResultSet(
         'SELECT s.* FROM playlist_songs ps JOIN songs s ON s.id = ps.song_id WHERE ps.playlist_id = ? ORDER BY ps.position ASC',
-        [playlistId]);
-      while (rs.goToNextRow()) {
-        out.push(PlaylistRepo.rowToSong(rs));
-      }
-      rs.close();
+        [playlistId],
+        (rs: relationalStore.ResultSet): Song[] => {
+          const out: Song[] = [];
+          while (rs.goToNextRow()) {
+            out.push(Db.rowToSong(rs));
+          }
+          return out;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'getPlaylistSongs fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   // ============ 规则式智能歌单(0.18.0) ============
 
   async listSmartPls(): Promise<SmartPlInfo[]> {
-    const out: SmartPlInfo[] = [];
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(
-        'SELECT id, name, rules, sort_by, limit_n, created_at FROM smart_playlists ORDER BY created_at ASC');
-      while (rs.goToNextRow()) {
-        const info = new SmartPlInfo();
-        info.id = rs.getLong(rs.getColumnIndex('id'));
-        info.name = rs.getString(rs.getColumnIndex('name'));
-        info.ruleCount = smartRulesFromJson(rs.getString(rs.getColumnIndex('rules'))).length;
-        info.sortBy = rs.getString(rs.getColumnIndex('sort_by'));
-        info.limitN = rs.getLong(rs.getColumnIndex('limit_n'));
-        info.createdAt = rs.getLong(rs.getColumnIndex('created_at'));
-        out.push(info);
-      }
-      rs.close();
+      return await Db.get().withResultSet(
+        'SELECT id, name, rules, sort_by, limit_n, created_at FROM smart_playlists ORDER BY created_at ASC', [],
+        (rs: relationalStore.ResultSet): SmartPlInfo[] => {
+          const out: SmartPlInfo[] = [];
+          while (rs.goToNextRow()) {
+            const info = new SmartPlInfo();
+            info.id = rs.getLong(rs.getColumnIndex('id'));
+            info.name = rs.getString(rs.getColumnIndex('name'));
+            info.ruleCount = smartRulesFromJson(rs.getString(rs.getColumnIndex('rules'))).length;
+            info.sortBy = rs.getString(rs.getColumnIndex('sort_by'));
+            info.limitN = rs.getLong(rs.getColumnIndex('limit_n'));
+            info.createdAt = rs.getLong(rs.getColumnIndex('created_at'));
+            out.push(info);
+          }
+          return out;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'listSmartPls fail %{public}s', (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   async getSmartPl(id: number): Promise<SmartPlFull | null> {
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(
-        'SELECT id, name, rules, sort_by, limit_n FROM smart_playlists WHERE id = ?', [id]);
-      let full: SmartPlFull | null = null;
-      if (rs.goToFirstRow()) {
-        full = new SmartPlFull();
-        full.id = rs.getLong(rs.getColumnIndex('id'));
-        full.name = rs.getString(rs.getColumnIndex('name'));
-        full.rules = smartRulesFromJson(rs.getString(rs.getColumnIndex('rules')));
-        full.sortBy = rs.getString(rs.getColumnIndex('sort_by'));
-        full.limitN = rs.getLong(rs.getColumnIndex('limit_n'));
-      }
-      rs.close();
-      return full;
+      return await Db.get().withResultSet(
+        'SELECT id, name, rules, sort_by, limit_n FROM smart_playlists WHERE id = ?', [id],
+        (rs: relationalStore.ResultSet): SmartPlFull | null => {
+          if (!rs.goToFirstRow()) {
+            return null;
+          }
+          const full = new SmartPlFull();
+          full.id = rs.getLong(rs.getColumnIndex('id'));
+          full.name = rs.getString(rs.getColumnIndex('name'));
+          full.rules = smartRulesFromJson(rs.getString(rs.getColumnIndex('rules')));
+          full.sortBy = rs.getString(rs.getColumnIndex('sort_by'));
+          full.limitN = rs.getLong(rs.getColumnIndex('limit_n'));
+          return full;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'getSmartPl %{public}d fail %{public}s', id, (e as Error).message);
       return null;
@@ -399,16 +394,15 @@ export class PlaylistRepo {
       return -1;
     }
     try {
-      const st = this.storeOrThrow();
-      const dup = await st.querySql('SELECT id FROM smart_playlists WHERE name = ?', [trimmed]);
-      const exists = dup.goToFirstRow();
-      dup.close();
+      const exists = await Db.get().withResultSet('SELECT id FROM smart_playlists WHERE name = ?', [trimmed],
+        (rs: relationalStore.ResultSet): boolean => rs.goToFirstRow());
       if (exists) {
         return -1;
       }
+      const st = this.storeOrThrow();
       const bucket: relationalStore.ValuesBucket = {
         'name': trimmed, 'rules': smartRulesToJson(rules), 'sort_by': sortBy,
-        'limit_n': limitN, 'created_at': Date.now()
+        'limit_n': Number.isFinite(limitN) ? Math.max(0, Math.round(limitN)) : 0, 'created_at': Date.now()
       };
       const rowId = await st.insert('smart_playlists', bucket);
       this.bump();
@@ -426,17 +420,17 @@ export class PlaylistRepo {
       return false;
     }
     try {
-      const st = this.storeOrThrow();
-      const dup = await st.querySql('SELECT id FROM smart_playlists WHERE name = ? AND id != ?', [trimmed, id]);
-      const exists = dup.goToFirstRow();
-      dup.close();
+      const exists = await Db.get().withResultSet('SELECT id FROM smart_playlists WHERE name = ? AND id != ?', [trimmed, id],
+        (rs: relationalStore.ResultSet): boolean => rs.goToFirstRow());
       if (exists) {
         return false;
       }
+      const st = this.storeOrThrow();
       const pred = new relationalStore.RdbPredicates('smart_playlists');
       pred.equalTo('id', id);
       const bucket: relationalStore.ValuesBucket = {
-        'name': trimmed, 'rules': smartRulesToJson(rules), 'sort_by': sortBy, 'limit_n': limitN
+        'name': trimmed, 'rules': smartRulesToJson(rules), 'sort_by': sortBy,
+        'limit_n': Number.isFinite(limitN) ? Math.max(0, Math.round(limitN)) : 0
       };
       const n = await st.update(bucket, pred);
       if (n > 0) {
@@ -474,14 +468,15 @@ export class PlaylistRepo {
         continue; // 空文本条件跳过(不构成过滤)
       }
       if (r.field === 'artist') {
-        conds.push('(s.artist LIKE ? OR s.album_artist LIKE ?)');
-        args.push(`%${v}%`, `%${v}%`);
+        const esc = `%${Db.escapeLike(v)}%`;
+        conds.push("(s.artist LIKE ? ESCAPE '\\' OR s.album_artist LIKE ? ESCAPE '\\')");
+        args.push(esc, esc);
       } else if (r.field === 'album') {
-        conds.push('s.album LIKE ?');
-        args.push(`%${v}%`);
+        conds.push("s.album LIKE ? ESCAPE '\\'");
+        args.push(`%${Db.escapeLike(v)}%`);
       } else if (r.field === 'genre') {
-        conds.push('s.genre LIKE ?');
-        args.push(`%${v}%`);
+        conds.push("s.genre LIKE ? ESCAPE '\\'");
+        args.push(`%${Db.escapeLike(v)}%`);
       } else if (r.field === 'codec') {
         conds.push('s.codec = ?');
         args.push(v.toLowerCase());
@@ -553,36 +548,37 @@ export class PlaylistRepo {
         p.orderBy = 'ORDER BY s.date_added DESC'; // 默认最近添加
       }
     }
-    if (limitN > 0) {
-      p.limitSql = ` LIMIT ${Math.round(limitN)}`;
+    if (Number.isFinite(limitN) && limitN > 0) {
+      p.limitSql = ' LIMIT ?';
+      p.args.push(Math.round(limitN));
     }
     return p;
   }
 
   // 智能歌单动态取曲:规则永远随曲库实时求值(无物化,无需刷新时机)
   async getSmartPlSongs(id: number): Promise<Song[]> {
-    const out: Song[] = [];
     try {
       const full = await this.getSmartPl(id);
       if (full === null || full.rules.length === 0) {
-        return out;
+        return [];
       }
       const q = this.buildSmartQuery(full.rules, full.sortBy, full.limitN);
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(`SELECT s.* ${q.from} ${q.where} ${q.orderBy} ${q.limitSql}`, q.args);
-      while (rs.goToNextRow()) {
-        out.push(PlaylistRepo.rowToSong(rs));
-      }
-      rs.close();
+      return await Db.get().withResultSet(`SELECT s.* ${q.from} ${q.where} ${q.orderBy} ${q.limitSql}`, q.args,
+        (rs: relationalStore.ResultSet): Song[] => {
+          const out: Song[] = [];
+          while (rs.goToNextRow()) {
+            out.push(Db.rowToSong(rs));
+          }
+          return out;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'getSmartPlSongs %{public}d fail %{public}s', id, (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   // 智能列表:recent = history 最近 20 首去重;added = date_added DESC 50;most = play_count count DESC 50
   async getSmartSongs(kind: string): Promise<Song[]> {
-    const out: Song[] = [];
     let sql = '';
     if (kind === 'recent') {
       sql = 'SELECT s.* FROM songs s JOIN ' +
@@ -593,19 +589,21 @@ export class PlaylistRepo {
     } else if (kind === 'most') {
       sql = 'SELECT s.* FROM songs s JOIN play_count pc ON pc.song_id = s.id ORDER BY pc.count DESC LIMIT 50';
     } else {
-      return out;
+      return [];
     }
     try {
-      const st = this.storeOrThrow();
-      const rs = await st.querySql(sql);
-      while (rs.goToNextRow()) {
-        out.push(PlaylistRepo.rowToSong(rs));
-      }
-      rs.close();
+      return await Db.get().withResultSet(sql, [],
+        (rs: relationalStore.ResultSet): Song[] => {
+          const out: Song[] = [];
+          while (rs.goToNextRow()) {
+            out.push(Db.rowToSong(rs));
+          }
+          return out;
+        });
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'getSmartSongs %{public}s fail %{public}s', kind, (e as Error).message);
+      return [];
     }
-    return out;
   }
 
   // 播放历史占位:统计已由 PlayerController → Db.recordPlay 落库,勿在此重复记录
