@@ -7,6 +7,11 @@
 
 ## [Unreleased]
 
+### Changed(0.26.1 更新应用图标与开屏启动图标)
+
+- 替换 `AppScope` 与 `entry` 分层桌面图标（`foreground.png` 1024×1024 透明去背主体 + `background.png` 1024×1024 纯白底）及开屏启动图标（`startIcon.png` 256×256 透明底）。
+- 版本号 0.26.1 / versionCode 26001。
+
 ### Changed(0.26.0 代码审查 Wave 4+5 专项:无锁实时音频回调 / 高精度 DSP / 性能与多端清理 / i18n 与构建门禁)
 
 - **实时音频回调无锁化与底层性能升级（CPP-P1-01 / CPP-P2-01~03 / CPP-P2-06~08 / CPP-P1-07 / CPP-P3-01）**：
