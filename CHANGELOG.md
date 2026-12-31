@@ -26,6 +26,7 @@
   - 补译 `en_US/element/string.json` 全部 12 条漏译中文文案（426 键 0 中文残留）。
   - `obfuscation-rules.txt` 补全 14 个 `router_map.json` 全局 Builder 与 NAPI/PlayCard/Backup/SmartPl/API 属性 `-keep-*` 白名单。
   - `entry/src/test/LocalUnit.test.ets` 替换为覆盖 `M3U`、`CueParser`、`LyricsParser`、`LyricsExtractor`（ID3v2.4 & MP4）与 `MetaParse`（WAV/codec probe）的 6 组核心解析单测。
+  - 新增 `entry/src/ohosTest/ets/test/NativeEngine.test.ets` 与 `DataAndService.test.ets`（14 项模拟器仪器化测试），在 `Pura 90 Pro`（API 26.0.0）模拟器实测通过：WAV 奇数块/31 段 double PEQ/倍速/Seek、频谱 `vizPoll` 峰值与 RMS、零拷贝 Crossfade 接力、无锁 Gapless、DSD64/DSD256 小文件 64KB 缓存解码、NAPI 异步并发、FLAC 尾块标签写回保留未知键、RDB 目录前缀边界/歌单守卫、队列原序+位置+边界持久化、`putWaveform` 子视图切片、`SettingsService.load(true)` 强制重载及 `Lang.L()` 防二次注入。
 - 版本号 0.26.0 / versionCode 26000。
 
 ### Fixed(0.25.3 代码审查 Wave 2+3 专项:RDB 单连接与事务 / 备份完整 / 全量 P1 UI 与路由 / 卡片与解析器修复)
