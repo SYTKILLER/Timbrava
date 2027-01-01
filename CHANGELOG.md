@@ -7,6 +7,13 @@
 
 ## [Unreleased]
 
+### Perf(0.26.2 合并 PR #1 并加固 FLAC 身份回填与歌词异步加载)
+
+- 合并社区 PR #1（`@dkfaubur645`）：为 `LyricsEditor` 补齐 `loadVersion` 版本号防乱序覆写保护、`importLrc()` 置位 `loaded = true` 与 `loadAsync()` `finally` 异步 `await fs.close(file)`（保留 0.25.3 的 `openTargetOf(song.path)` 与 `Math.min(st.size, 4 MiB)` 修复）。
+- 加固 `ScanService.convergePath()` FLAC `pcm_md5` 回填链路：在 PR #1 异步化思路基础上改为纯异步 `readFlacPcmMd5Async(f.fd)` 直读 FLAC `STREAMINFO` 42 字节（跳过 `PICTURE`/`VORBIS_COMMENT` 负载、直接 `fs.stat(fd)` 且不将重依赖模块 `ScanService.ets` 引入 TaskPool 工作线程），彻底消除 UI 线程阻塞与数 MB 封面读盘分配。
+- `DataAndService.test.ets` 新增 FLAC `pcm_md5` 回填与 UI 线程阻塞回归测试（覆盖普通路径、`uri:file://` 路径与 4 MiB 内嵌封面 FLAC，Pura 90 Pro 模拟器 15/15 全量通过）。
+- 版本号 0.26.2 / versionCode 26002。
+
 ### Changed(0.26.1 更新应用图标与开屏启动图标)
 
 - 替换 `AppScope` 与 `entry` 分层桌面图标（`foreground.png` 1024×1024 透明去背主体 + `background.png` 1024×1024 纯白底）及开屏启动图标（`startIcon.png` 256×256 透明底）。

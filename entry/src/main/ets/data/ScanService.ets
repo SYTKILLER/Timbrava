@@ -1,7 +1,6 @@
 // 媒体库扫描:根目录(路径/URI)递归遍历 → 扩展名过滤 → 标签解析 → 差分入库(mtime/size 差分 + 内容 hash 身份) → 封面缓存。
 // 内容身份(0.12.0):曲目身份 = (文件 SHA-256, cueStartMs);导入自动查重/移动认领/退役合并,详见 parseAndStore。
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { taskpool } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -35,18 +34,6 @@ interface NativeHashModule {
   hashFd(fd: number): Promise<string>;
   fingerprintFd(fd: number, full: boolean): Promise<string>;
   chmodPath?: (path: string, mode: number) => boolean;
-}
-
-@Concurrent
-function readPcmMd5(fd: number, path: string): string {
-  const size: number = fs.statSync(openTargetOf(path)).size;
-  const name: string = path.substring(path.lastIndexOf('/') + 1);
-  const readAt: ReadAt = (off: number, len: number): Uint8Array => {
-    const buf: ArrayBuffer = new ArrayBuffer(len);
-    const n: number = fs.readSync(fd, buf, { offset: off, length: len });
-    return new Uint8Array(buf, 0, n);
-  };
-  return parseAudioMeta(name, size, readAt, readAt).pcmMd5;
 }
 
 export class ScanService {
@@ -638,6 +625,62 @@ export class ScanService {
     }
   }
 
+  // 异步仅读取 FLAC STREAMINFO 中的 16 字节 PCM MD5(不阻塞 UI 线程,不读取数 MB 封面/注释,无 TaskPool 重模块加载风险)
+  private async readFlacPcmMd5Async(fd: number): Promise<string> {
+    const st = await fs.stat(fd);
+    const fsize = st.size;
+    if (fsize < 42) {
+      return '';
+    }
+    const fastBuf = new ArrayBuffer(42);
+    const fastN = await fs.read(fd, fastBuf, { offset: 0, length: 42 });
+    if (fastN < 42) {
+      return '';
+    }
+    const head = new Uint8Array(fastBuf, 0, fastN);
+    if (head[0] !== 0x66 || head[1] !== 0x4C || head[2] !== 0x61 || head[3] !== 0x43) {
+      return '';
+    }
+    const hexOf16 = (u8: Uint8Array, off: number): string => {
+      const kHex = '0123456789abcdef';
+      let out = '';
+      for (let i = 0; i < 16; i++) {
+        const b = u8[off + i];
+        out += kHex.charAt((b >> 4) & 0xF) + kHex.charAt(b & 0xF);
+      }
+      return out;
+    };
+    let last = (head[4] & 0x80) !== 0;
+    let type = head[4] & 0x7f;
+    let len = (head[5] << 16) | (head[6] << 8) | head[7];
+    if (type === 0 && len >= 34) {
+      return hexOf16(head, 26);
+    }
+    let p = 8 + len;
+    const bhBuf = new ArrayBuffer(4);
+    for (let guard = 0; guard < 127 && !last && p + 4 <= fsize; guard++) {
+      const n = await fs.read(fd, bhBuf, { offset: p, length: 4 });
+      if (n < 4) {
+        break;
+      }
+      const bh = new Uint8Array(bhBuf, 0, 4);
+      last = (bh[0] & 0x80) !== 0;
+      type = bh[0] & 0x7f;
+      len = (bh[1] << 16) | (bh[2] << 8) | bh[3];
+      const bodyOff = p + 4;
+      if (type === 0 && len >= 34 && bodyOff + 34 <= fsize) {
+        const md5Buf = new ArrayBuffer(16);
+        const mn = await fs.read(fd, md5Buf, { offset: bodyOff + 18, length: 16 });
+        if (mn === 16) {
+          return hexOf16(new Uint8Array(md5Buf, 0, 16), 0);
+        }
+        break;
+      }
+      p = bodyOff + len;
+    }
+    return '';
+  }
+
   // 单路径开文件求值 → 按物理文件回写所有行;返回 false=文件失联/求值失败(留空自愈)
   private async convergePath(p: string, kind: 'fp' | 'pcm' | 'hash'): Promise<boolean> {
     try {
@@ -652,8 +695,7 @@ export class ScanService {
           return true;
         }
         if (kind === 'pcm') {
-          // 等待工作线程完成所有同步读取后，才能在 finally 中关闭文件。
-          const pcmMd5: string = await taskpool.execute(readPcmMd5, f.fd, p) as string;
+          const pcmMd5 = await this.readFlacPcmMd5Async(f.fd);
           if (pcmMd5.length === 0) {
             return false;
           }

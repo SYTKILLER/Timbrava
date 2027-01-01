@@ -1,7 +1,10 @@
 import { describe, beforeAll, afterAll, it, expect } from '@ohos/hypium';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { common } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Db } from '../../../main/ets/data/Db';
+import { ScanService } from '../../../main/ets/data/ScanService';
 import { PlaylistRepo } from '../../../main/ets/data/PlaylistRepo';
 import { LibraryStore } from '../../../main/ets/data/LibraryStore';
 import { Song } from '../../../main/ets/data/Model';
@@ -210,6 +213,133 @@ export default function dataAndServiceTest() {
       const bp = AppStorage.get<string>('bp') ?? '';
       expect(bp.length > 0).assertTrue();
       expect(AppStorage.get<boolean>('appForeground')).assertTrue();
+    });
+
+    it('flac_pcm_md5_converge_async_and_ui_stall', 0, async () => {
+      expect(ctx !== null).assertTrue();
+      const c = ctx as common.UIAbilityContext;
+      ScanService.get().init(c);
+      for (let i = 0; i < 34 && ScanService.get().isConverging(); i++) {
+        await new Promise<void>((r: () => void): void => {
+          setTimeout(r, 150);
+        });
+      }
+      expect(ScanService.get().isConverging()).assertFalse();
+
+      const expectedMd5 = '3eef8c2c813a08aba2d75f7914a5a56b';
+      const raw = await c.resourceManager.getRawFileContent('test2.flac');
+      const tag = `__pr1_bench_${Date.now()}`;
+      const plainPath = `${c.filesDir}/pr1_plain_${tag}.flac`;
+      const bigCoverPath = `${c.filesDir}/pr1_bigcover_${tag}.flac`;
+      const uriPath = `uri:file://${plainPath}`;
+
+      const f1 = fs.openSync(plainPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f1.fd, raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+      } finally {
+        fs.closeSync(f1);
+      }
+
+      const f2 = fs.openSync(bigCoverPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        const hdr = new Uint8Array(46);
+        hdr[0] = 0x66;
+        hdr[1] = 0x4C;
+        hdr[2] = 0x61;
+        hdr[3] = 0x43;
+        hdr[4] = 0x00;
+        hdr[5] = 0x00;
+        hdr[6] = 0x00;
+        hdr[7] = 0x22;
+        for (let i = 8; i < 42; i++) {
+          hdr[i] = raw[i];
+        }
+        hdr[42] = 0x86;
+        hdr[43] = 0x40;
+        hdr[44] = 0x00;
+        hdr[45] = 0x00;
+        fs.writeSync(f2.fd, hdr.buffer);
+        const zeroChunk = new ArrayBuffer(4 * 1024 * 1024);
+        fs.writeSync(f2.fd, zeroChunk);
+      } finally {
+        fs.closeSync(f2);
+      }
+
+      const s1 = makeTestSong(plainPath, 'PR1 Plain', 'PR1', 'PR1');
+      s1.pcmMd5 = '';
+      s1.fp = `pr1_fp_${tag}_1`;
+      s1.hash = `pr1_hash_${tag}_1`;
+      const s2 = makeTestSong(uriPath, 'PR1 Uri', 'PR1', 'PR1');
+      s2.pcmMd5 = '';
+      s2.fp = `pr1_fp_${tag}_2`;
+      s2.hash = `pr1_hash_${tag}_2`;
+      const s3 = makeTestSong(bigCoverPath, 'PR1 BigCover', 'PR1', 'PR1');
+      s3.pcmMd5 = '';
+      s3.fp = `pr1_fp_${tag}_3`;
+      s3.hash = `pr1_hash_${tag}_3`;
+
+      const ids: number[] = [];
+      try {
+        const id1 = await Db.get().upsertSong(s1, true);
+        const id2 = await Db.get().upsertSong(s2, true);
+        const id3 = await Db.get().upsertSong(s3, true);
+        ids.push(id1, id2, id3);
+
+        let lastTick = Date.now();
+        let maxGapMs = 0;
+        const timer = setInterval(() => {
+          const now = Date.now();
+          const gap = now - lastTick;
+          if (gap > maxGapMs) {
+            maxGapMs = gap;
+          }
+          lastTick = now;
+        }, 16);
+
+        const t0 = Date.now();
+        let r1Md5_1 = '';
+        let r1Md5_2 = '';
+        let r1Md5_3 = '';
+        try {
+          await ScanService.get().convergeIdentities();
+          const q1 = await Db.get().querySongs('id = ?', [id1], '', 1, 0);
+          const q2 = await Db.get().querySongs('id = ?', [id2], '', 1, 0);
+          const q3 = await Db.get().querySongs('id = ?', [id3], '', 1, 0);
+          r1Md5_1 = q1.length > 0 ? q1[0].pcmMd5 : '';
+          r1Md5_2 = q2.length > 0 ? q2[0].pcmMd5 : '';
+          r1Md5_3 = q3.length > 0 ? q3[0].pcmMd5 : '';
+
+          for (let round = 0; round < 2; round++) {
+            await Db.get().updateSongsPcmMd5ByPath(bigCoverPath, '');
+            await ScanService.get().convergeIdentities();
+          }
+        } finally {
+          clearInterval(timer);
+        }
+        const totalMs = Date.now() - t0;
+        hilog.info(0x0001, '[Timbrava][PR1Bench]',
+          's1=%{public}s s2=%{public}s s3=%{public}s totalMs=%{public}d maxGapMs=%{public}d',
+          r1Md5_1, r1Md5_2, r1Md5_3, totalMs, maxGapMs);
+
+        expect(r1Md5_1).assertEqual(expectedMd5);
+        expect(r1Md5_2).assertEqual(expectedMd5);
+        expect(r1Md5_3).assertEqual(expectedMd5);
+      } finally {
+        for (const id of ids) {
+          try {
+            await Db.get().removeSongCompletely(id);
+          } catch (e) {
+          }
+        }
+        try {
+          fs.unlinkSync(plainPath);
+        } catch (e) {
+        }
+        try {
+          fs.unlinkSync(bigCoverPath);
+        } catch (e) {
+        }
+      }
     });
   });
 }
