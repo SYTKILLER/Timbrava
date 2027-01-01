@@ -1,6 +1,7 @@
 // 媒体库扫描:根目录(路径/URI)递归遍历 → 扩展名过滤 → 标签解析 → 差分入库(mtime/size 差分 + 内容 hash 身份) → 封面缓存。
 // 内容身份(0.12.0):曲目身份 = (文件 SHA-256, cueStartMs);导入自动查重/移动认领/退役合并,详见 parseAndStore。
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { taskpool } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -34,6 +35,18 @@ interface NativeHashModule {
   hashFd(fd: number): Promise<string>;
   fingerprintFd(fd: number, full: boolean): Promise<string>;
   chmodPath?: (path: string, mode: number) => boolean;
+}
+
+@Concurrent
+function readPcmMd5(fd: number, path: string): string {
+  const size: number = fs.statSync(openTargetOf(path)).size;
+  const name: string = path.substring(path.lastIndexOf('/') + 1);
+  const readAt: ReadAt = (off: number, len: number): Uint8Array => {
+    const buf: ArrayBuffer = new ArrayBuffer(len);
+    const n: number = fs.readSync(fd, buf, { offset: off, length: len });
+    return new Uint8Array(buf, 0, n);
+  };
+  return parseAudioMeta(name, size, readAt, readAt).pcmMd5;
 }
 
 export class ScanService {
@@ -639,23 +652,12 @@ export class ScanService {
           return true;
         }
         if (kind === 'pcm') {
-          let fsize = 0;
-          try {
-            fsize = fs.statSync(openTargetOf(p)).size;
-          } catch (e) {
-            fsize = 0;
-          }
-          const name = p.substring(p.lastIndexOf('/') + 1);
-          const readAt: ReadAt = (off: number, len: number): Uint8Array => {
-            const buf = new ArrayBuffer(len);
-            const n = fs.readSync(f.fd, buf, { offset: off, length: len });
-            return new Uint8Array(buf, 0, n);
-          };
-          const meta = parseAudioMeta(name, fsize, readAt, readAt);
-          if (meta.pcmMd5.length === 0) {
+          // 等待工作线程完成所有同步读取后，才能在 finally 中关闭文件。
+          const pcmMd5: string = await taskpool.execute(readPcmMd5, f.fd, p) as string;
+          if (pcmMd5.length === 0) {
             return false;
           }
-          await Db.get().updateSongsPcmMd5ByPath(p, meta.pcmMd5);
+          await Db.get().updateSongsPcmMd5ByPath(p, pcmMd5);
           return true;
         }
         const hash = await this.hashFileFd(f.fd);
@@ -665,7 +667,7 @@ export class ScanService {
         await Db.get().updateSongsHashByPath(p, hash);
         return true;
       } finally {
-        fs.closeSync(f);
+        await fs.close(f);
       }
     } catch (e) {
       return false; // 失联/无权限:留空,下次启动续算(行保持 path 语义)

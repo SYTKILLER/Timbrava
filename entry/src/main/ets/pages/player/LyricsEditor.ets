@@ -47,6 +47,7 @@ export struct LyricsEditorDest {
   @State songId: number = -1;
   @State loaded: boolean = false;
   @State savedTip: ResourceStr = '';
+  private loadVersion: number = 0;
   private pathStack: NavPathStack | null = null;
 
   aboutToAppear(): void {
@@ -69,6 +70,7 @@ export struct LyricsEditorDest {
     if (id < 0) {
       return;
     }
+    const version: number = ++this.loadVersion;
     let text = PlayerController.get().currentLyrics;
     if (text.length === 0) {
       text = await Db.get().getLyricsCache(id);
@@ -90,11 +92,14 @@ export struct LyricsEditorDest {
       } finally {
         if (file !== null) {
           try {
-            fs.closeSync(file);
+            await fs.close(file);
           } catch (e2) {
           }
         }
       }
+    }
+    if (version !== this.loadVersion) {
+      return;
     }
     const arr: EditorLine[] = this.parseLines(text);
     this.lines = arr;
@@ -153,7 +158,9 @@ export struct LyricsEditorDest {
         this.getUIContext().getPromptAction().showToast({ message: $r('app.string.lrc_import_failed') });
         return;
       }
+      this.loadVersion++; // 导入成功后忽略仍在加载的内嵌歌词
       this.lines = arr;
+      this.loaded = true;
       this.getUIContext().getPromptAction().showToast({ message: $r('app.string.lrc_imported') });
       hilog.info(DOMAIN, TAG, 'lrc imported lines=%{public}d', arr.length);
     } catch (e) {
